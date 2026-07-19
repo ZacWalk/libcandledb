@@ -8,10 +8,10 @@
       "generator": "Ninja",
       "cacheVariables": {
         "BUILD_TESTING": "ON",
-        "SPIKEDB_AVX512": "OFF",
-        "SPIKEDB_AUDIT": "OFF",
-        "SPIKEDB_SANITIZE": "OFF",
-        "SPIKEDB_TEST_CACHE": ""
+        "CANDLEDB_AVX512": "OFF",
+        "CANDLEDB_AUDIT": "OFF",
+        "CANDLEDB_SANITIZE": "OFF",
+        "CANDLEDB_TEST_CACHE": ""
       }
     },
     {
@@ -32,20 +32,20 @@
       "name": "variant",
       "hidden": true,
       "cacheVariables": {
-        "SPIKEDB_AVX512": "$penv{SPIKEDB_AVX512}",
-        "SPIKEDB_AUDIT": "$penv{SPIKEDB_AUDIT}",
-        "SPIKEDB_SANITIZE": "$penv{SPIKEDB_SANITIZE}",
-        "SPIKEDB_TEST_CACHE": "$penv{SPIKEDB_TEST_CACHE}"
+        "CANDLEDB_AVX512": "$penv{CANDLEDB_AVX512}",
+        "CANDLEDB_AUDIT": "$penv{CANDLEDB_AUDIT}",
+        "CANDLEDB_SANITIZE": "$penv{CANDLEDB_SANITIZE}",
+        "CANDLEDB_TEST_CACHE": "$penv{CANDLEDB_TEST_CACHE}"
       }
     },
     { "name": "windows-debug", "inherits": "windows", "binaryDir": "${sourceDir}/build/x64-windows/debug", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
     { "name": "windows-release", "inherits": "windows", "binaryDir": "${sourceDir}/build/x64-windows/release", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
     { "name": "linux-debug", "inherits": "linux", "binaryDir": "${sourceDir}/build/x64-linux/debug", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
     { "name": "linux-release", "inherits": "linux", "binaryDir": "${sourceDir}/build/x64-linux/release", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
-    { "name": "windows-variant-debug", "inherits": ["variant", "windows-debug"], "binaryDir": "${sourceDir}/build/x64-windows/variants/$penv{SPIKEDB_VARIANT}/debug" },
-    { "name": "windows-variant-release", "inherits": ["variant", "windows-release"], "binaryDir": "${sourceDir}/build/x64-windows/variants/$penv{SPIKEDB_VARIANT}/release" },
-    { "name": "linux-variant-debug", "inherits": ["variant", "linux-debug"], "binaryDir": "${sourceDir}/build/x64-linux/variants/$penv{SPIKEDB_VARIANT}/debug" },
-    { "name": "linux-variant-release", "inherits": ["variant", "linux-release"], "binaryDir": "${sourceDir}/build/x64-linux/variants/$penv{SPIKEDB_VARIANT}/release" }
+    { "name": "windows-variant-debug", "inherits": ["variant", "windows-debug"], "binaryDir": "${sourceDir}/build/x64-windows/variants/$penv{CANDLEDB_VARIANT}/debug" },
+    { "name": "windows-variant-release", "inherits": ["variant", "windows-release"], "binaryDir": "${sourceDir}/build/x64-windows/variants/$penv{CANDLEDB_VARIANT}/release" },
+    { "name": "linux-variant-debug", "inherits": ["variant", "linux-debug"], "binaryDir": "${sourceDir}/build/x64-linux/variants/$penv{CANDLEDB_VARIANT}/debug" },
+    { "name": "linux-variant-release", "inherits": ["variant", "linux-release"], "binaryDir": "${sourceDir}/build/x64-linux/variants/$penv{CANDLEDB_VARIANT}/release" }
   ],
   "buildPresets": [
     { "name": "windows-debug", "configurePreset": "windows-debug" },

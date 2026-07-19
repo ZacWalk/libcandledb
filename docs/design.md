@@ -1,14 +1,14 @@
-# SpikeDB Design
+# libcandledb Design
 
-Reference description of the code in [src/spike_db.c](../src/spike_db.c) and
-[src/spike_db.h](../src/spike_db.h). It documents what the implementation does
+Reference description of the code in [src/candledb.c](../src/candledb.c) and
+[src/candledb.h](../src/candledb.h). It documents what the implementation does
 today, not a roadmap.
 
 ---
 
 ## 1. Workload and data model
 
-SpikeDB is a single-file, embeddable store for financial time series
+libcandledb is a single-file, embeddable store for financial time series
 (ticks, candles), with one ingester process and many concurrent reader
 processes.
 
@@ -23,11 +23,11 @@ Value:  opaque bytes, 0 .. 65000 B
 market data (one aggressive order prints several fills under a single
 exchange nanosecond). Series that are naturally unique per timestamp use
 `seq = 0` and the seq-less API wrappers. Duplicate
-`(symbol, time, seq)` insertion is rejected with `SPIKEDB_INVAL`.
+`(symbol, time, seq)` insertion is rejected with `CANDLEDB_INVAL`.
 
 > Format history: v6 added `seq` to the key, widening `LeafSlot` from 16 to
 > 20 bytes and `SkipNode` from 144 to 148. There is no migration path from
-> v5 files; `SPIKEDB_MAGIC` was bumped to `"SPIKEDB\x06"`.
+> v5 files; `CANDLEDB_MAGIC` was bumped to `"SPIKEDB\x06"`.
 
 Design consequences of the workload:
 
@@ -39,22 +39,22 @@ Design consequences of the workload:
 | Files far larger than RAM | No `mmap`; explicit page cache over `pread` / `ReadFile` |
 | One writer, many reader processes | OS file range lock, shared for readers, exclusive for writers |
 | Crash safety without WAL cost | Copy-on-write pages + double-buffered CRC-checked meta pages (see §5 for where this is still incomplete) |
-| Retention (drop old data) | `spike_db_truncate_before` frees whole leaves |
+| Retention (drop old data) | `candledb_truncate_before` frees whole leaves |
 
 Explicit non-goals: secondary indexes, variable-length keys, cross-batch
 transactions, MVCC snapshot isolation, compression, big-endian hosts, and
-thread safety within a single `SpikeDB*` handle.
+thread safety within a single `CandleDB*` handle.
 
 ---
 
 ## 2. File layout
 
-Every page is 64 KB (`SPIKEDB_PAGE_SIZE`).
+Every page is 64 KB (`CANDLEDB_PAGE_SIZE`).
 
 | Pages | Contents |
 |---|---|
 | 0–1 | Meta page A / meta page B (double-buffered, CRC-32C) |
-| 2–17 | Symbol directory (`SPIKEDB_SYMDIR_PAGES = 16`) |
+| 2–17 | Symbol directory (`CANDLEDB_SYMDIR_PAGES = 16`) |
 | 18+ | `SymbolRoot` pages, skip-list node pages, leaf pages, freelist pages |
 
 Pages 18 and above are allocated dynamically: the freelist is consulted
@@ -89,8 +89,12 @@ struct MetaPage {
 Meta pages are never held in the page cache; they are read and written
 directly through the I/O helpers into `db->meta_buf[2]`.
 
+`magic` is `CANDLEDB_MAGIC`: the bytes `SPIKEDB` followed by the format
+version. They spell the library's former name, SpikeDB, and keep it on
+purpose, because every existing file carries them.
+
 `user_meta` holds the caller's ingest cursor (see
-`spike_db_batch_put_meta`). Putting it in the meta page rather than in a
+`candledb_batch_put_meta`). Putting it in the meta page rather than in a
 record is what makes it commit and roll back with the data in the same
 transaction, which is what an ingester needs to restart without a gap or
 a double-apply. It costs no extra page and no extra fsync. Rollback is
@@ -98,7 +102,7 @@ free as well: `txn_rollback` re-reads the meta page from disk.
 
 The checksum is CRC-32C (Castagnoli), computed with SSE4.2 `_mm_crc32_*`
 when CPUID reports support and with a table-driven software fallback
-otherwise. The polynomial is internal to SpikeDB but must stay stable
+otherwise. The polynomial is internal to libcandledb but must stay stable
 across both paths.
 
 ### 3.1a Page checksum trailer
@@ -110,14 +114,14 @@ just adopt the same convention. `page_write_checked` stamps it and
 through exactly those two helpers, so there is one place that could forget
 and it is covered by every test that reads anything back.
 
-A read that fails verification returns `SPIKEDB_CORRUPT` from `page_pin`
+A read that fails verification returns `CANDLEDB_CORRUPT` from `page_pin`
 rather than serving the bytes. That matters more here than in a general
 store: a silently torn leaf does not crash anything, it just returns a
 wrong price into a model or an order.
 
 The layouts that previously ran to the end of a page were trimmed to fit:
-the leaf value heap now grows down from `SPDB_PAGE_BODY` instead of
-`SPIKEDB_PAGE_SIZE`, the free list holds one fewer id, and the symbol
+the leaf value heap now grows down from `CDB_PAGE_BODY` instead of
+`CANDLEDB_PAGE_SIZE`, the free list holds one fewer id, and the symbol
 directory holds 4095 slots per page instead of 4096 (65520 total).
 
 Cost is one CRC pass per page write and per cache miss. On the 100k-record
@@ -141,9 +145,9 @@ page; the root is seeded with `rng_state = mix64(symbol ^ 0xC0FFEE)` and
 `current_max_level = 1`.
 
 The directory is fixed-size and never grows: a symbol count approaching
-65536 degrades probe length, and a full directory returns `SPIKEDB_FULL`.
+65536 degrades probe length, and a full directory returns `CANDLEDB_FULL`.
 
-`spike_db_symbol_drop` leaves a **tombstone** (`root_page = INVALID` with
+`candledb_symbol_drop` leaves a **tombstone** (`root_page = INVALID` with
 the symbol id retained) rather than zeroing the slot, because zeroing it
 would cut the probe chain of any symbol that collided with it. Lookups
 probe past tombstones and creation reuses the first one it saw, so
@@ -170,7 +174,7 @@ This page is the entry point for every operation on a symbol. Because the
 head sentinel's `forward[]` array lives inline, growing the skip list's
 height never relocates the head.
 
-`spike_db_max_time`, `spike_db_min_time` and `spike_db_count` are a single
+`candledb_max_time`, `candledb_min_time` and `candledb_count` are a single
 read of one field of this page (`read_root_field`), so a polling bot pays
 one warm cache hit per call.
 
@@ -193,9 +197,9 @@ page) rather than burning a page per tower. A node is addressed by a
 being filled; slots are handed out by bumping `used_count`, and a new page
 is allocated when it fills. Individual node slots are never recycled.
 Node pages are chained through `next_node_page` from the current one, so
-`spike_db_symbol_drop` can enumerate and free a symbol's whole index.
+`candledb_symbol_drop` can enumerate and free a symbol's whole index.
 
-`SPIKEDB_MAX_LEVEL = 16` with `p = 0.5` indexes on the order of 2^16
+`CANDLEDB_MAX_LEVEL = 16` with `p = 0.5` indexes on the order of 2^16
 leaves per symbol.
 
 ### 3.5 Leaf page
@@ -226,7 +230,7 @@ Free space is `value_heap_bottom - (64 + 20 * record_count)`. A record
 needs `20 + value_len` bytes. Capacity is therefore 779 records for
 64-byte values and 1487 for 24-byte values.
 
-**Fixed-width** (`record_size != 0`, set by `spike_db_symbol_define`) —
+**Fixed-width** (`record_size != 0`, set by `candledb_symbol_define`) —
 three columnar arrays of fixed capacity
 `cap = (65532 - 64) / (12 + record_size)`:
 
@@ -241,7 +245,7 @@ three columnar arrays of fixed capacity
 This costs `12 + record_size` per record instead of `20 + value_len`, so
 10.5% more rows fit at 64-byte records and 22.3% more at 24-byte ones — on
 a 100 GB file that is tens of GB and proportionally less I/O. More
-importantly the payload column is contiguous, so `spike_db_read_range` is
+importantly the payload column is contiguous, so `candledb_read_range` is
 one `memcpy` per leaf straight into the caller's array rather than a copy
 per record, and there is no value heap to fragment (`leaf_compact` is a
 no-op).
@@ -302,7 +306,7 @@ Three cases, in order of frequency:
 2. **In-leaf insert.** `leaf_upsert` places the value at
    `value_heap_bottom`, `memmove`s the slot-directory tail by one slot,
    and updates the header. Existing values never move. When the key is
-   already present and `SPIKEDB_PUT_OVERWRITE` was requested, the value
+   already present and `CANDLEDB_PUT_OVERWRITE` was requested, the value
    is rewritten in place if it fits in the old slot's span and appended
    to the heap otherwise; the record count and the leaf's time bounds are
    unchanged, and the abandoned bytes are reclaimed by the next
@@ -322,7 +326,7 @@ so it survives reopen without a global RNG.
 predecessor refs from the descent, raises `current_max_level` if needed,
 and writes the leaf's `skiplist_node_ref` back-pointer.
 
-### 4.3 Batch write (`spike_db_write`)
+### 4.3 Batch write (`candledb_write`)
 
 1. Acquire the exclusive file lock; refresh meta.
 2. `txn_begin`.
@@ -332,18 +336,18 @@ and writes the leaf's `skiplist_node_ref` back-pointer.
 4. Walk the sorted entries; because they are grouped by symbol, the
    symbol-directory lookup happens once per distinct symbol. Puts go
    through `symbol_insert` (with `overwrite` set for
-   `SPIKEDB_PUT_OVERWRITE` entries), deletes through `symbol_delete`.
+   `CANDLEDB_PUT_OVERWRITE` entries), deletes through `symbol_delete`.
    A delete of an absent key, or of a symbol that was never written, is a
    no-op rather than an error — replaying a correction has to be safe.
    A symbol root page is only created for entries that actually insert.
 5. Apply any queued `user_meta` updates to the in-memory meta page.
-6. On any failure, roll back and return `SPIKEDB_FULL` if the cache ran
+6. On any failure, roll back and return `CANDLEDB_FULL` if the cache ran
    out of unpinned victims, otherwise the originating status (so a
-   duplicate key surfaces as `SPIKEDB_INVAL`).
+   duplicate key surfaces as `CANDLEDB_INVAL`).
 7. Otherwise `txn_commit`, then release the lock.
 
-`spike_db_write` does not clear the batch; reusing it without
-`spike_db_batch_clear` will replay the same records and fail as
+`candledb_write` does not clear the batch; reusing it without
+`candledb_batch_clear` will replay the same records and fail as
 duplicates.
 
 ### 4.4 Point lookup (`lookup_key`)
@@ -353,16 +357,16 @@ symbol lookup → descend → `leaf_search`, then:
 
 | `dir` | Public entry point | Slot taken |
 |---|---|---|
-| `0` | `spike_db_get`, `spike_db_get_seq` | `pos`, only if `exact` |
-| `-1` | `spike_db_get_le` (as-of, `seq = UINT32_MAX`) | `pos` if exact, else `pos - 1` |
-| `+1` | `spike_db_get_ge` (`seq = 0`) | `pos`, if within the leaf |
+| `0` | `candledb_get`, `candledb_get_seq` | `pos`, only if `exact` |
+| `-1` | `candledb_get_le` (as-of, `seq = UINT32_MAX`) | `pos` if exact, else `pos - 1` |
+| `+1` | `candledb_get_ge` (`seq = 0`) | `pos`, if within the leaf |
 
 When the chosen slot falls outside the landing leaf, the directional
 forms walk `prev_leaf` / `next_leaf`. Every key on a neighbouring leaf
 lies on one side of the target, so re-running the same search there lands
 on the last slot (going backwards) or slot 0 (going forwards); empty
 leaves are simply skipped. The value is copied into a `malloc`'d buffer
-the caller frees with `spike_db_free`.
+the caller frees with `candledb_free`.
 
 `get_le` is the point-in-time primitive — last trade as of `T`,
 prevailing quote as of `T` — and is what avoids lookahead bias in feature
@@ -379,19 +383,19 @@ payload.
 
 Records are copied out **a chunk at a time** (`iter_fill`): up to 1024
 records or 256 KB, packed into an iterator-owned buffer as
-`[u64 time][u32 seq][u32 len][bytes]`. `spike_db_iter_next` then serves
+`[u64 time][u32 seq][u32 len][bytes]`. `candledb_iter_next` then serves
 from that buffer with no locking, no pinning and no per-record copy — the
 pointer it hands back points straight into the chunk. Total bytes copied
 is the same as the old per-record path, but the page is pinned once per
 leaf instead of once per record.
 
-`spike_db_iter_next_batch` exposes the chunk directly for replay loops.
+`candledb_iter_next_batch` exposes the chunk directly for replay loops.
 A short non-zero return only means the chunk ran out.
 
 Positioning and the chunk fill stop at a page they cannot read (failed
 checksum, I/O or lock error, allocation failure). Every recorded failure
 bumps the handle's `err_gen`; the iterator compares it around each step
-and keeps the cause in its `status`, so `spike_db_iter_status` tells a
+and keeps the cause in its `status`, so `candledb_iter_status` tells a
 damaged page apart from the end of the range. Records before the failure
 are still delivered. `read_range` uses the same check around positioning.
 
@@ -403,7 +407,7 @@ with the workload this store targets (hours-long training scans against a
 live ingester) that means an unbounded ingest stall, so it is only
 appropriate for short scans.
 
-`SPIKEDB_SCAN_NONBLOCKING` drops the lock between chunks. A writer then
+`CANDLEDB_SCAN_NONBLOCKING` drops the lock between chunks. A writer then
 waits at most for one chunk copy. The cost is isolation: reads are
 read-committed, not snapshot. On each refill the iterator compares
 `txn_id` against the value it last saw, and if the file has moved on it
@@ -431,7 +435,7 @@ relocating one page cascades without bound.
 
 #### Direction
 
-`SPIKEDB_SCAN_REVERSE` walks newest to oldest: positioning finds the
+`CANDLEDB_SCAN_REVERSE` walks newest to oldest: positioning finds the
 greatest key `<= time_hi` (`cursor_seek_rev`, walking `prev_leaf` when the
 landing leaf holds nothing at or below the target) and the chunk fill
 steps down through each leaf. "Give me the last N ticks" and "walk back to
@@ -439,14 +443,14 @@ the session open" are then bounded work instead of a scan from the start
 of the range. The non-blocking resume point mirrors accordingly —
 `iter_resume_key` steps down instead of up.
 
-`spike_db_iter_seek` repositions a live iterator in its current direction,
+`candledb_iter_seek` repositions a live iterator in its current direction,
 reusing its lock and buffer.
 
 Merged scans are forward-only.
 
 #### Merged multi-symbol replay
 
-`spike_db_scan_multi` keeps one small cursor per symbol — `(leaf, slot)`
+`candledb_scan_multi` keeps one small cursor per symbol — `(leaf, slot)`
 plus the key of the record it is sitting on — and a binary min-heap of
 cursor indices ordered by `(time, seq, symbol)`. Filling a chunk pops the
 heap, copies that record, advances the cursor, and sifts down; only the
@@ -471,7 +475,7 @@ The cost is one re-descent per symbol per commit observed, which is why
 non-blocking merges suit watchlists of tens to hundreds rather than
 thousands.
 
-### 4.6 Delete (`symbol_delete`, `spike_db_delete_range`)
+### 4.6 Delete (`symbol_delete`, `candledb_delete_range`)
 
 `symbol_delete` descends to the leaf, `memmove`s the slot directory down
 over the removed slot, and then has three cases to repair:
@@ -499,13 +503,13 @@ are never recycled, matching the insert path.
 Finally the root's `record_count` is decremented and `min_time` /
 `max_time` are re-read from `first_leaf` / `last_leaf`.
 
-`spike_db_delete_range` repeatedly finds the lowest key `>= time_lo` and
+`candledb_delete_range` repeatedly finds the lowest key `>= time_lo` and
 deletes it while that key is `<= time_hi`. Each pass removes exactly one
 record, so progress is guaranteed and no key list has to be materialized
 — `O(k log N)` for `k` deletions, which is the right trade for an
 operation that runs during corrections rather than on the hot path.
 
-### 4.7 Retention (`spike_db_truncate_before`)
+### 4.7 Retention (`candledb_truncate_before`)
 
 Under the exclusive lock, in one transaction:
 
@@ -542,13 +546,13 @@ allocation plus a double-buffered meta page.
 5. Flip the in-memory `active_meta` marker. This publishes the
    transaction.
 
-`SPIKEDB_WRITE_NOSYNC` skips steps 2 and 4. Ordering and atomicity are
+`CANDLEDB_WRITE_NOSYNC` skips steps 2 and 4. Ordering and atomicity are
 unchanged — the meta flip still publishes all-or-nothing — but a power
 loss can lose recent commits, because the meta page may reach the platter
 before the data it refers to. Two fsyncs per commit is right for a batch
 loader and wrong for a tick ingester committing every few milliseconds,
 and the exchange is the system of record anyway: on restart the ingester
-resumes from the cursor in `MetaPage.user_meta`. `spike_db_sync` flushes
+resumes from the cursor in `MetaPage.user_meta`. `candledb_sync` flushes
 on the caller's own schedule.
 
 **Rollback** (`txn_rollback`) and a failed commit both go through
@@ -562,15 +566,15 @@ actually has instead of a mutated copy of the old one. Pages allocated by
 the failed transaction stay unreachable and are effectively leaked until
 reused via the watermark.
 
-**Recovery** (`spike_db_open`): read both meta pages, validate magic and
+**Recovery** (`candledb_open`): read both meta pages, validate magic and
 CRC, and adopt the valid one with the higher `txn_id`. If neither
-validates, the open fails with `SPIKEDB_CORRUPT`. Anything written by a
+validates, the open fails with `CANDLEDB_CORRUPT`. Anything written by a
 half-completed transaction is unreachable from the surviving meta. A
 file shorter than the reserved pages is formatted only if it is empty or
 holds nothing but zero page bodies — what an interrupted format leaves,
 since format writes the zeroed symbol directory first and the meta pages
 last; a truncated database or a file that never was one, even one whose
-first page happens to be zero, is refused with `SPIKEDB_CORRUPT`,
+first page happens to be zero, is refused with `CANDLEDB_CORRUPT`,
 untouched.
 
 #### Where this is not yet true
@@ -584,7 +588,7 @@ of the batch visible under the old `txn_id`.
 This is measured, not theoretical: `test_io_write_failure_unwinds` fails
 the second page write of a commit and finds a file whose root page reports
 the new record count while the leaf chain is still the old one —
-`spike_db_verify` calls it corrupt. The next successful commit rewrites
+`candledb_verify` calls it corrupt. The next successful commit rewrites
 both consistently and repairs it, but a reader in between sees a database
 that does not verify. A commit made after the flip itself was lost — a
 torn or damaged newest meta, or a crash just before it — is worse off: it
@@ -627,7 +631,7 @@ beyond RAM.
   their mid-transaction bytes would destroy the copy that a rollback (or a
   concurrent reader on the older meta) still needs.
 - **Cache exhaustion**: if no victim can be found, `db->cache_oom` is set,
-  the transaction is rolled back, and the caller sees `SPIKEDB_FULL`. In
+  the transaction is rolled back, and the caller sees `CANDLEDB_FULL`. In
   practice this means leaked pins, such as an iterator that was never
   closed.
 - **Rollback** (`cache_discard_dirty`) invalidates both dirty slots and
@@ -637,7 +641,7 @@ beyond RAM.
 I/O is `pread` / `pwrite` on POSIX and `ReadFile` / `WriteFile` with
 `OVERLAPPED` offsets on Windows. Those five calls — read, write, fsync,
 lock, unlock — are reached through a per-handle function table
-(`SpikeDB_IoOps` in `src/spike_db_internal.h`) that defaults to the real
+(`CandleDB_IoOps` in `src/candledb_internal.h`) that defaults to the real
 implementations. The test suite installs a wrapper to fail the Nth call of
 a kind, which is the only way to reach the error-handling half of the
 code; nothing in a release build changes but one indirect call per page.
@@ -646,7 +650,7 @@ code; nothing in a release build changes but one indirect call per page.
 
 ## 7. Concurrency
 
-**Within a process**, a `SpikeDB*` handle is *not* thread-safe. Give each
+**Within a process**, a `CandleDB*` handle is *not* thread-safe. Give each
 thread its own handle or serialize access externally.
 
 **Across handles and processes**, coordination uses a single OS file range
@@ -656,9 +660,9 @@ lock on one byte at file offset `1 << 40` — far past any real data:
   **shared**.
 - Writers (`write`, `truncate_before`) take it **exclusive** for the whole
   transaction.
-- `spike_db_scan` holds the shared lock from creation until
-  `spike_db_iter_close`, so a long-lived iterator blocks the writer for
-  its whole life. `SPIKEDB_SCAN_NONBLOCKING` takes and releases it once
+- `candledb_scan` holds the shared lock from creation until
+  `candledb_iter_close`, so a long-lived iterator blocks the writer for
+  its whole life. `CANDLEDB_SCAN_NONBLOCKING` takes and releases it once
   per chunk instead (see §4.5).
 
 An iterator holds no page pins between calls in either mode, so releasing
@@ -677,16 +681,16 @@ pages are not served.
 
 ## 8. Limits and constants
 
-These are the values the code actually computes; `SPDB_STATIC_ASSERT`
+These are the values the code actually computes; `CDB_STATIC_ASSERT`
 checks at compile time that each structure and capacity stops short of the
 checksum trailer.
 
 | Constant | Value |
 |---|---|
-| `SPIKEDB_PAGE_SIZE` | 65536 (65532 usable + 4-byte CRC trailer) |
-| `SPIKEDB_MAX_LEVEL` | 16 |
-| `SPIKEDB_SYMDIR_PAGES` | 16 (4095 slots per page, 65520 total) |
-| `SPIKEDB_RESERVED_PAGES` | 18 |
+| `CANDLEDB_PAGE_SIZE` | 65536 (65532 usable + 4-byte CRC trailer) |
+| `CANDLEDB_MAX_LEVEL` | 16 |
+| `CANDLEDB_SYMDIR_PAGES` | 16 (4095 slots per page, 65520 total) |
+| `CANDLEDB_RESERVED_PAGES` | 18 |
 | Max value length | 65000 bytes |
 | Max fixed `record_size` | 16384 bytes |
 | Transactional user metadata | 4096 bytes |
@@ -697,9 +701,9 @@ checksum trailer.
 | Records per leaf, variable | 779 at 64 B values, 1487 at 24 B |
 | Records per leaf, fixed | 861 at 64 B (+10.5%), 1818 at 24 B (+22.3%) |
 
-Status codes: `SPIKEDB_OK` (0), `SPIKEDB_NOT_FOUND` (-1),
-`SPIKEDB_ERROR` (-2), `SPIKEDB_FULL` (-3), `SPIKEDB_CORRUPT` (-4),
-`SPIKEDB_INVAL` (-5). Open flags: `SPIKEDB_OPEN_READONLY` (the file must
+Status codes: `CANDLEDB_OK` (0), `CANDLEDB_NOT_FOUND` (-1),
+`CANDLEDB_ERROR` (-2), `CANDLEDB_FULL` (-3), `CANDLEDB_CORRUPT` (-4),
+`CANDLEDB_INVAL` (-5). Open flags: `CANDLEDB_OPEN_READONLY` (the file must
 already exist and is never created).
 
 ---
@@ -727,15 +731,15 @@ already exist and is never created).
 
 These are known gaps, not planned commitments:
 
-- Asynchronous read-ahead during long scans (`spike_db_prefetch` warms the
+- Asynchronous read-ahead during long scans (`candledb_prefetch` warms the
   cache synchronously instead).
 - SIMD intra-leaf search (the scalar binary search is far below I/O cost).
 - Online compaction of leaf chains fragmented by heavy mid-time inserts.
-- MVCC / snapshot isolation. `SPIKEDB_SCAN_NONBLOCKING` gives
+- MVCC / snapshot isolation. `CANDLEDB_SCAN_NONBLOCKING` gives
   read-committed scans that do not stall the writer, but there is still
   no stable snapshot (see §4.5).
 - Reuse of individual skip-list node slots. A symbol's node pages are
-  freed wholesale by `spike_db_symbol_drop`, but slots inside a live
+  freed wholesale by `candledb_symbol_drop`, but slots inside a live
   symbol's node page are never recycled.
 - `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`.
 - Big-endian hosts, thread safety on a shared handle, compression.

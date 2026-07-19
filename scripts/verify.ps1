@@ -10,7 +10,7 @@ $manifest = Read-DDManifest $root -ForBuild
 if ($request.schema -ne 1 -or $request.projectRoot -ne $root -or
     $request.command -notin @('check', 'audit', 'asan', 'lowmem', 'all') -or
     $request.dryRun -isnot [bool] -or $request.parameters -isnot [hashtable]) {
-    throw 'Expected a schema 1 SpikeDB verification request from dd.'
+    throw 'Expected a schema 1 libcandledb verification request from dd.'
 }
 $parameters = @{}
 $definitions = $manifest.commands[$request.command].parameters
@@ -38,10 +38,10 @@ $plans = @(
             preset = "$hostName-variant-$config"
             directory = "build/$platform/variants/$variant/$config"
             cache = @{
-                SPIKEDB_AVX512 = $(if ($parameters.arch -eq 'AVX512') { 'ON' } else { 'OFF' })
-                SPIKEDB_AUDIT = $(if ($pass -eq 'audit') { 'ON' } else { 'OFF' })
-                SPIKEDB_SANITIZE = $(if ($pass -eq 'asan') { 'ON' } else { 'OFF' })
-                SPIKEDB_TEST_CACHE = $(if ($pass -eq 'cache16') { '16' } elseif ($pass -eq 'cache32') { '32' } else { '' })
+                CANDLEDB_AVX512 = $(if ($parameters.arch -eq 'AVX512') { 'ON' } else { 'OFF' })
+                CANDLEDB_AUDIT = $(if ($pass -eq 'audit') { 'ON' } else { 'OFF' })
+                CANDLEDB_SANITIZE = $(if ($pass -eq 'asan') { 'ON' } else { 'OFF' })
+                CANDLEDB_TEST_CACHE = $(if ($pass -eq 'cache16') { '16' } elseif ($pass -eq 'cache32') { '32' } else { '' })
             }
         }
     }
@@ -49,9 +49,9 @@ $plans = @(
 $results = @()
 if (-not $request.dryRun) {
     Assert-DDDependencies $root
-    $env:SPIKEDB_TEST_MODE = if ($parameters.quick) { 'quick' } else { '' }
+    $env:CANDLEDB_TEST_MODE = if ($parameters.quick) { 'quick' } else { '' }
     foreach ($plan in $plans) {
-        $env:SPIKEDB_VARIANT = $plan.variant
+        $env:CANDLEDB_VARIANT = $plan.variant
         foreach ($name in $plan.cache.Keys) {
             [Environment]::SetEnvironmentVariable($name, $plan.cache[$name], 'Process')
         }
@@ -60,7 +60,7 @@ if (-not $request.dryRun) {
         $stateKey = "$($plan.variant)-$config"
         $manifest.build[$platform][$stateKey] = $plan.preset
         $results += Invoke-DDBuild $root $manifest $stateKey @{}
-        $results += Invoke-DDTests $root $manifest $stateKey @{ label = '^spike_db$' } @()
+        $results += Invoke-DDTests $root $manifest $stateKey @{ label = '^candledb$' } @()
     }
 }
 @{
