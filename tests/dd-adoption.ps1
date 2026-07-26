@@ -16,9 +16,9 @@ function Invoke-Driver([string[]]$Arguments, [int]$ExpectedExit = 0) {
 
 $upstream = Get-Content (Join-Path $root 'docs/dd-upstream.json') -Raw | ConvertFrom-Json -AsHashtable
 if ($upstream.repository -ne 'https://github.com/ZacWalk/dd' -or
-    $upstream.revision -ne '114890d721907dee64651371947f49dd33dad27c' -or
-    $upstream.version -ne '0.2.2') {
-    throw 'Expected the reviewed dd v0.2.2 release.'
+    $upstream.revision -ne '8f72731b8ac6a62e4bcd1cb358a9b3b22e869f0d' -or
+    $upstream.version -ne '0.2.3') {
+    throw 'Expected the reviewed dd v0.2.3 release.'
 }
 $vendoredFiles = @('dd.ps1') + @(
     Get-ChildItem (Join-Path $root '.dd') -Recurse -File -Force |
