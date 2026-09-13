@@ -1,5 +1,4 @@
 build/
-tmp/
+/tmp/
+.vs/
 /.vscode/
-.dd/state/
-*.dd-backup-*

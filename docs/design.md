@@ -26,8 +26,10 @@ exchange nanosecond). Series that are naturally unique per timestamp use
 `(symbol, time, seq)` insertion is rejected with `CANDLEDB_INVAL`.
 
 > Format history: v6 added `seq` to the key, widening `LeafSlot` from 16 to
-> 20 bytes and `SkipNode` from 144 to 148. There is no migration path from
-> v5 files; `CANDLEDB_MAGIC` was bumped to `"SPIKEDB\x06"`.
+> 20 bytes and `SkipNode` from 144 to 148; v7 added the per-page CRC-32C
+> trailer (§3.1a) and the optional fixed-width leaves. There is no migration
+> path between versions: `CANDLEDB_MAGIC` is now `"SPIKEDB\x07"`, and a file
+> written in another version is refused.
 
 Design consequences of the workload:
 
@@ -73,7 +75,7 @@ The on-disk format is little-endian only, and all on-disk structs use
 
 ```c
 struct MetaPage {
-    uint64_t magic;                    /* "SPIKEDB\x06" */
+    uint64_t magic;                    /* "SPIKEDB\x07" */
     uint64_t txn_id;                   /* monotonic; higher valid one wins */
     uint64_t total_pages_allocated;    /* bump watermark */
     uint32_t freelist_head;            /* page id, or INVALID */
