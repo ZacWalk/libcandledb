@@ -40,7 +40,9 @@ static dd_status os_status(DWORD code)
 	case ERROR_FILE_EXISTS:
 	case ERROR_ALREADY_EXISTS: return DD_EXISTS;
 	case ERROR_DISK_FULL:
-	case ERROR_HANDLE_DISK_FULL: return DD_LIMIT;
+	case ERROR_HANDLE_DISK_FULL:
+	case ERROR_DISK_QUOTA_EXCEEDED: return DD_LIMIT;
+	case ERROR_FILENAME_EXCED_RANGE: return DD_TOO_LARGE;
 	default: return DD_IO;
 	}
 }
@@ -81,6 +83,10 @@ static dd_status file_read_at(void* ctx, uint64_t offset, dd_slice_u8 out, size_
 	os_file* f = (os_file*)ctx;
 	size_t done = 0;
 	*got = 0;
+	if (offset > (uint64_t)INT64_MAX - out.len)
+	{
+		return DD_TOO_LARGE;
+	}
 	while (done < out.len)
 	{
 		OVERLAPPED ov;
@@ -112,6 +118,10 @@ static dd_status file_write_at(void* ctx, uint64_t offset, dd_view_u8 data)
 {
 	os_file* f = (os_file*)ctx;
 	size_t done = 0;
+	if (offset > (uint64_t)INT64_MAX - data.len)
+	{
+		return DD_TOO_LARGE;
+	}
 	while (done < data.len)
 	{
 		OVERLAPPED ov;
@@ -121,7 +131,7 @@ static dd_status file_write_at(void* ctx, uint64_t offset, dd_view_u8 data)
 		if (!WriteFile(f->handle, data.p + done, want, &wrote, &ov))
 		{
 			f->last_error = GetLastError();
-			return os_status(f->last_error) == DD_LIMIT ? DD_LIMIT : DD_IO;
+			return os_status(f->last_error);
 		}
 		if (wrote == 0)
 		{
@@ -145,7 +155,7 @@ static dd_status file_resize(void* ctx, uint64_t size)
 	if (!SetFileInformationByHandle(f->handle, FileEndOfFileInfo, &info, sizeof info))
 	{
 		f->last_error = GetLastError();
-		return DD_IO;
+		return os_status(f->last_error);
 	}
 	return DD_OK;
 }
@@ -352,10 +362,18 @@ static dd_status host_open(void* ctx, dd_string path, cdb_open_mode mode, cdb_fi
 	}
 	else
 	{
-		f->handle = open_named(name, wide, access, share, creation);
-		if (f->handle == INVALID_HANDLE_VALUE)
+		DWORD attributes = named_attributes(name, wide);
+		if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 		{
-			s = os_fail(error, GetLastError(), "the file could not be opened");
+			s = dd_fail(error, DD_IS_DIRECTORY, dd_string_cstr("the path names a folder"));
+		}
+		else
+		{
+			f->handle = open_named(name, wide, access, share, creation);
+			if (f->handle == INVALID_HANDLE_VALUE)
+			{
+				s = os_fail(error, GetLastError(), "the file could not be opened");
+			}
 		}
 	}
 	dd_free(os->alloc, name, name_bytes);

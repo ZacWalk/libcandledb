@@ -27,6 +27,11 @@ uint32_t cdb_crc32c_hw(dd_view_u8 bytes);
    *first, which may be null. A null db is one problem. */
 uint32_t cdb_debug_check(const cdb_db* db, dd_error* first);
 
+/* Test hooks: hold a page pinned in the cache, as a leaked pin would, dirty too when asked, and let it go. The suites
+   use them to show verify a cache whose slots are taken. false when the cache cannot give the page. */
+bool cdb_debug_hold(cdb_db* db, uint32_t page_id, bool dirty);
+void cdb_debug_unpin(cdb_db* db, uint32_t page_id);
+
 /* Called at the end of every call that mutates the store: the audit build (cdb_audit_on.c) runs cdb_debug_check and
    traps on a problem, so a leaked pin fails the call that leaked it; the ordinary build (cdb_audit_off.c) does
    nothing. */

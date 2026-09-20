@@ -1,5 +1,5 @@
 /* integrity_tests.c - cdb_verify, page checksums, the two CRC-32C paths, the handle's own invariants, files that are
-   not databases, and how failures are reported.
+   not databases, a verify that needs a free cache slot, and how failures are reported.
    SPDX-License-Identifier: MIT */
 
 #include "cdb_test.h"
@@ -65,6 +65,62 @@ static void verify_clean(dd_test* t)
 	if (cdb_fixture_reopen(t, &f, 0, false))
 	{
 		DD_EXPECT_OK(t, cdb_verify(f.db, &report, NULL));
+	}
+	cdb_fixture_close(t, &f);
+}
+
+/* Pins directory pages 2 to 16, which fill slots 0 to 14 of a fresh handle, and then page 17, which takes the last slot.
+   Pages 2 to 16 are let go, so a walk has slots of its own; page 17 stays pinned, and dirty when asked. */
+static void hold_last_slot(dd_test* t, cdb_db* db, bool dirty)
+{
+	uint32_t page;
+	for (page = 2; page < 17; ++page)
+	{
+		DD_EXPECT(t, cdb_debug_hold(db, page, false));
+	}
+	DD_EXPECT(t, cdb_debug_hold(db, 17, dirty));
+	for (page = 2; page < 17; ++page)
+	{
+		cdb_debug_unpin(db, page);
+	}
+}
+
+/* Verify maps each page's owner in cache slots it borrows, and a cache whose last slot is pinned or dirty has none to
+   lend. Verify refuses with DD_LIMIT then, rather than pass with its ownership checks never made; with a free slot
+   below the taken ones, it checks every page. */
+static void verify_needs_a_free_cache_slot(dd_test* t)
+{
+	cdb_fixture f;
+	cdb_verify_report report;
+	uint64_t count = 0;
+	if (!cdb_fixture_open(t, &f, CDB_MIN_CACHE_PAGES) || !DD_EXPECT_OK(t, cdb_test_seed(t, f.db, 1, 0, 2000)))
+	{
+		cdb_fixture_close(t, &f);
+		return;
+	}
+	if (cdb_fixture_reopen(t, &f, CDB_MIN_CACHE_PAGES, false))
+	{
+		hold_last_slot(t, f.db, false);
+		DD_EXPECT_STATUS(t, DD_LIMIT, cdb_verify(f.db, &report, NULL));
+		cdb_debug_unpin(f.db, 17);
+		DD_EXPECT_OK(t, cdb_verify(f.db, &report, NULL));
+		DD_EXPECT_EQ_U64(t, 0, report.errors);
+		DD_EXPECT_OK(t, cdb_count(f.db, 1, &count, NULL));
+		DD_EXPECT_EQ_U64(t, 2000, count);
+	}
+	if (cdb_fixture_reopen(t, &f, CDB_MIN_CACHE_PAGES, false))
+	{
+		hold_last_slot(t, f.db, true);
+		cdb_debug_unpin(f.db, 17);
+		DD_EXPECT_STATUS(t, DD_LIMIT, cdb_verify(f.db, &report, NULL));
+	}
+	if (cdb_fixture_reopen(t, &f, CDB_MIN_CACHE_PAGES, false))
+	{
+		DD_EXPECT(t, cdb_debug_hold(f.db, 2, false));
+		DD_EXPECT_OK(t, cdb_verify(f.db, &report, NULL));
+		DD_EXPECT_EQ_U64(t, 0, report.errors);
+		DD_EXPECT_EQ_U64(t, 1, report.symbols);
+		cdb_debug_unpin(f.db, 2);
 	}
 	cdb_fixture_close(t, &f);
 }
@@ -139,7 +195,8 @@ static void page_checksum_detects_corruption(dd_test* t)
 }
 
 /* Where the format keeps the links the tests below damage (the layouts in src/candledb.c): a meta's commit number and
-   free-list head, a free-list page's count and entries, a root's first and last leaves, and a leaf's neighbours. */
+   free-list head, a free-list page's count and entries, a root's first and last leaves and node page, a leaf's
+   neighbours, index node and value slots, an index node's height and links, and a directory slot. */
 enum
 {
 	META_TXN = 8,
@@ -149,8 +206,17 @@ enum
 	ROOT_SYMBOL = 0,
 	ROOT_FIRST_LEAF = 40,
 	ROOT_LAST_LEAF = 44,
+	ROOT_NODE_PAGE = 56,
 	LEAF_PREV = 32,
-	LEAF_NEXT = 36
+	LEAF_NEXT = 36,
+	LEAF_NODE = 40,
+	SLOT_SIZE = 20,
+	SLOT_OFFSET = 12,
+	NODE_PAGE_HEADER = 16,
+	NODE_SIZE = 148,
+	NODE_LEVEL = 16,
+	NODE_FORWARD = 20,
+	DIR_SLOT_SIZE = 16
 };
 
 enum
@@ -168,14 +234,31 @@ static uint32_t file_u32(dd_slice_u8 file, uint32_t page, size_t offset)
 	return v;
 }
 
-/* Rewrites a u32 of a closed store's page and restamps the page's checksum, so only the structure is damaged. */
-static void file_put_u32(dd_slice_u8 file, uint32_t page, size_t offset, uint32_t value)
+static uint64_t file_u64(dd_slice_u8 file, uint32_t page, size_t offset)
+{
+	uint64_t v;
+	memcpy(&v, file.p + (size_t)page * CDB_PAGE_SIZE + offset, sizeof v);
+	return v;
+}
+
+/* Rewrites bytes of a closed store's page and restamps the page's checksum, so only the structure is damaged. */
+static void file_put(dd_slice_u8 file, uint32_t page, size_t offset, const void* bytes, size_t len)
 {
 	uint8_t* p = file.p + (size_t)page * CDB_PAGE_SIZE;
 	uint32_t crc;
-	memcpy(p + offset, &value, sizeof value);
+	memcpy(p + offset, bytes, len);
 	crc = cdb_crc32c_soft(dd_view_u8_make(p, CDB_PAGE_SIZE - 4));
 	memcpy(p + CDB_PAGE_SIZE - 4, &crc, sizeof crc);
+}
+
+static void file_put_u32(dd_slice_u8 file, uint32_t page, size_t offset, uint32_t value)
+{
+	file_put(file, page, offset, &value, sizeof value);
+}
+
+static void file_put_u64(dd_slice_u8 file, uint32_t page, size_t offset, uint64_t value)
+{
+	file_put(file, page, offset, &value, sizeof value);
 }
 
 static bool file_holds_page(dd_slice_u8 file, uint32_t page)
@@ -369,6 +452,255 @@ static void free_list_out_of_range_is_refused(dd_test* t)
 	}
 }
 
+/* ---- Damage verify must find ------------------------------------------------------------------------------- */
+
+enum
+{
+	DAMAGE_A = 91, /* seeded first: its root is page 18 */
+	DAMAGE_B = 92,
+	DAMAGE_DROPPED = 93, /* seeded and dropped, so the free list holds pages */
+	DAMAGE_RECORDS = 10000
+};
+
+/* Opens a store holding DAMAGE_A and DAMAGE_B over many leaves, with a free list, closes it and gives its bytes. */
+static bool damage_open(dd_test* t, cdb_fixture* f, dd_slice_u8* file)
+{
+	if (!cdb_fixture_open(t, f, 0))
+	{
+		return false;
+	}
+	if (!DD_EXPECT_OK(t, cdb_test_seed(t, f->db, DAMAGE_A, 0, DAMAGE_RECORDS)) ||
+	    !DD_EXPECT_OK(t, cdb_test_seed(t, f->db, DAMAGE_B, 0, DAMAGE_RECORDS)) ||
+	    !DD_EXPECT_OK(t, cdb_test_seed(t, f->db, DAMAGE_DROPPED, 0, DAMAGE_RECORDS)) ||
+	    !DD_EXPECT_OK(t, cdb_symbol_drop(f->db, DAMAGE_DROPPED, NULL)))
+	{
+		cdb_fixture_close(t, f);
+		return false;
+	}
+	cdb_test_close(t, f->db);
+	f->db = NULL;
+	*file = cdb_mem_fs_bytes(&f->fs, cdb_test_db);
+	if (!DD_EXPECT(t, file_holds_page(*file, CDB_RESERVED_PAGES)) ||
+	    !DD_EXPECT_EQ_U64(t, DAMAGE_A, file_u64(*file, CDB_RESERVED_PAGES, ROOT_SYMBOL)))
+	{
+		cdb_fixture_close(t, f);
+		return false;
+	}
+	return true;
+}
+
+/* Reopens the damaged store, expects verify to refuse it with words in its first error, and closes it. */
+static void damage_expect(dd_test* t, cdb_fixture* f, const char* words)
+{
+	cdb_verify_report report;
+	if (cdb_fixture_reopen(t, f, 0, false))
+	{
+		DD_EXPECT_STATUS(t, DD_MALFORMED, cdb_verify(f->db, &report, NULL));
+		if (!DD_EXPECT(t, strstr(report.first_error, words) != NULL))
+		{
+			dd_test_note(t, report.first_error);
+		}
+	}
+	cdb_fixture_close(t, f);
+}
+
+/* Where a symbol's directory slot lies; false when the directory has none. */
+static bool file_dir_slot(dd_slice_u8 file, uint64_t symbol, uint32_t* page, uint32_t* slot)
+{
+	uint32_t p;
+	for (p = CDB_SYMDIR_START; p < (uint32_t)(CDB_SYMDIR_START + CDB_SYMDIR_PAGES); ++p)
+	{
+		uint32_t s;
+		for (s = 0; s < (CDB_PAGE_SIZE - 4) / DIR_SLOT_SIZE; ++s)
+		{
+			if (file_u64(file, p, (size_t)s * DIR_SLOT_SIZE) == symbol &&
+			    file_u32(file, p, (size_t)s * DIR_SLOT_SIZE + 8) != UINT32_MAX)
+			{
+				*page = p;
+				*slot = s;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* The page and offset of the index node a leaf names. */
+static uint32_t file_node(dd_slice_u8 file, uint32_t leaf, size_t* offset)
+{
+	uint64_t ref = file_u64(file, leaf, LEAF_NODE);
+	*offset = NODE_PAGE_HEADER + (size_t)((ref & 0xFFFFFF) - 1) * NODE_SIZE;
+	return (uint32_t)(ref >> 24);
+}
+
+/* A free-list entry naming a symbol's root would hand the root out to be overwritten. */
+static void verify_finds_free_page_in_use(dd_test* t)
+{
+	cdb_fixture f;
+	dd_slice_u8 file;
+	uint32_t meta;
+	uint32_t head;
+	uint32_t count;
+	if (!damage_open(t, &f, &file))
+	{
+		return;
+	}
+	meta = file_active_meta(file);
+	head = file_u32(file, meta, META_FREE_LIST);
+	if (!DD_EXPECT(t, file_holds_page(file, head)) || !DD_EXPECT(t, (count = file_u32(file, head, FREE_COUNT)) > 0))
+	{
+		cdb_fixture_close(t, &f);
+		return;
+	}
+	file_put_u32(file, head, FREE_ENTRIES + (size_t)4 * (count - 1), CDB_RESERVED_PAGES);
+	damage_expect(t, &f, "two owners");
+}
+
+/* Two leaves naming each other's index nodes: an unlink through either would cut the wrong one out. */
+static void verify_finds_swapped_index_nodes(dd_test* t)
+{
+	cdb_fixture f;
+	dd_slice_u8 file;
+	uint32_t first;
+	uint32_t second;
+	uint64_t a;
+	if (!damage_open(t, &f, &file))
+	{
+		return;
+	}
+	first = file_u32(file, CDB_RESERVED_PAGES, ROOT_FIRST_LEAF);
+	second = file_u32(file, first, LEAF_NEXT);
+	a = file_u64(file, first, LEAF_NODE);
+	file_put_u64(file, first, LEAF_NODE, file_u64(file, second, LEAF_NODE));
+	file_put_u64(file, second, LEAF_NODE, a);
+	damage_expect(t, &f, "index node");
+}
+
+/* An index node of height 0, which no level links and an unlink would leave reachable. */
+static void verify_finds_node_without_height(dd_test* t)
+{
+	cdb_fixture f;
+	dd_slice_u8 file;
+	uint8_t zero = 0;
+	size_t offset;
+	uint32_t page;
+	if (!damage_open(t, &f, &file))
+	{
+		return;
+	}
+	page = file_node(file, file_u32(file, CDB_RESERVED_PAGES, ROOT_FIRST_LEAF), &offset);
+	file_put(file, page, offset + NODE_LEVEL, &zero, sizeof zero);
+	damage_expect(t, &f, "height 0");
+}
+
+/* Level 0 of the index skipping a leaf's node: a lookup for a key in that leaf lands on the leaf before it. */
+static void verify_finds_node_left_out(dd_test* t)
+{
+	cdb_fixture f;
+	dd_slice_u8 file;
+	uint32_t first;
+	uint32_t third;
+	size_t offset;
+	uint32_t page;
+	if (!damage_open(t, &f, &file))
+	{
+		return;
+	}
+	first = file_u32(file, CDB_RESERVED_PAGES, ROOT_FIRST_LEAF);
+	third = file_u32(file, file_u32(file, first, LEAF_NEXT), LEAF_NEXT);
+	if (!DD_EXPECT(t, file_holds_page(file, third)))
+	{
+		cdb_fixture_close(t, &f);
+		return;
+	}
+	page = file_node(file, first, &offset);
+	file_put_u64(file, page, offset + NODE_FORWARD, file_u64(file, third, LEAF_NODE));
+	damage_expect(t, &f, "index reaches");
+}
+
+/* Two values sharing bytes: a lookup of one key gives back another record's value. */
+static void verify_finds_overlapping_values(dd_test* t)
+{
+	cdb_fixture f;
+	dd_slice_u8 file;
+	uint32_t first;
+	if (!damage_open(t, &f, &file))
+	{
+		return;
+	}
+	first = file_u32(file, CDB_RESERVED_PAGES, ROOT_FIRST_LEAF);
+	file_put_u32(file, first, 64 + SLOT_SIZE + SLOT_OFFSET, file_u32(file, first, 64 + SLOT_OFFSET));
+	damage_expect(t, &f, "overlap");
+}
+
+/* A directory slot moved off its probe chain: a lookup misses the symbol, and a write would give it a second root. */
+static void verify_finds_directory_slot_out_of_place(dd_test* t)
+{
+	cdb_fixture f;
+	dd_slice_u8 file;
+	uint8_t moved[DIR_SLOT_SIZE];
+	uint8_t empty[DIR_SLOT_SIZE] = {0};
+	uint32_t page = 0;
+	uint32_t slot = 0;
+	uint32_t to;
+	if (!damage_open(t, &f, &file))
+	{
+		return;
+	}
+	if (!DD_EXPECT(t, file_dir_slot(file, DAMAGE_A, &page, &slot)))
+	{
+		cdb_fixture_close(t, &f);
+		return;
+	}
+	to = slot > 0 ? slot - 1 : slot + 1;
+	if (!DD_EXPECT(t, memcmp(file.p + (size_t)page * CDB_PAGE_SIZE + (size_t)to * DIR_SLOT_SIZE, empty, sizeof empty) ==
+	                      0))
+	{
+		cdb_fixture_close(t, &f);
+		return;
+	}
+	memcpy(moved, file.p + (size_t)page * CDB_PAGE_SIZE + (size_t)slot * DIR_SLOT_SIZE, sizeof moved);
+	file_put(file, page, (size_t)to * DIR_SLOT_SIZE, moved, sizeof moved);
+	file_put(file, page, (size_t)slot * DIR_SLOT_SIZE, empty, sizeof empty);
+	damage_expect(t, &f, "lookup stops");
+}
+
+/* A root whose node pages are another symbol's: a drop is refused before it frees them, and the other symbol keeps
+   its index. */
+static void drop_refuses_another_symbols_nodes(dd_test* t)
+{
+	cdb_fixture f;
+	dd_slice_u8 file;
+	cdb_verify_report report;
+	uint32_t page = 0;
+	uint32_t slot = 0;
+	uint32_t root_b;
+	size_t offset;
+	uint64_t kept = 0;
+	if (!damage_open(t, &f, &file))
+	{
+		return;
+	}
+	if (!DD_EXPECT(t, file_dir_slot(file, DAMAGE_B, &page, &slot)))
+	{
+		cdb_fixture_close(t, &f);
+		return;
+	}
+	root_b = file_u32(file, page, (size_t)slot * DIR_SLOT_SIZE + 8);
+	file_put_u32(file, CDB_RESERVED_PAGES, ROOT_NODE_PAGE,
+	             file_node(file, file_u32(file, root_b, ROOT_FIRST_LEAF), &offset));
+	if (cdb_fixture_reopen(t, &f, 0, false))
+	{
+		DD_EXPECT_STATUS(t, DD_MALFORMED, cdb_verify(f.db, &report, NULL));
+		DD_EXPECT_STATUS(t, DD_MALFORMED, cdb_symbol_drop(f.db, DAMAGE_A, NULL));
+		DD_EXPECT_OK(t, cdb_count(f.db, DAMAGE_B, &kept, NULL));
+		DD_EXPECT_EQ_U64(t, DAMAGE_RECORDS, kept);
+		DD_EXPECT_EQ_U64(t, DAMAGE_RECORDS, cdb_test_scan_count(t, f.db, DAMAGE_B, 0, UINT64_MAX));
+		DD_EXPECT(t, cdb_test_value_is(f.db, DAMAGE_B, DAMAGE_RECORDS - 1, 0, "0123456789abcdef"));
+	}
+	cdb_fixture_close(t, &f);
+}
+
 /* If the two paths ever disagree, every file written on a machine with the instruction is unreadable on one without,
    and the other way round. */
 static void crc32_paths_agree(dd_test* t)
@@ -514,6 +846,7 @@ static void open_checks_extent_and_retries_format(dd_test* t)
 {
 	cdb_mem_fs fs;
 	cdb_db* db;
+	cdb_stats stats;
 	size_t length;
 	cdb_mem_fs_init(&fs, t->alloc);
 	cdb_mem_fs_fault(&fs, CDB_MEM_SIZE, 1);
@@ -528,8 +861,13 @@ static void open_checks_extent_and_retries_format(dd_test* t)
 	if (db != NULL)
 	{
 		DD_EXPECT_OK(t, cdb_test_seed(t, db, 1, 0, 1));
+		cdb_stats_get(db, &stats);
 		cdb_test_close(t, db);
-		length = cdb_mem_fs_size(&fs, cdb_test_db) - 1;
+		/* The undo journal's space past the extent is no part of the store: only a cut into the extent damages it. */
+		length = (size_t)stats.total_pages * CDB_PAGE_SIZE;
+		cdb_mem_fs_cut(&fs, cdb_test_db, length);
+		DD_EXPECT_OK(t, cdb_test_open_status(t, &fs, cdb_test_db, cdb_test_cache_pages, true));
+		length -= 1;
 		cdb_mem_fs_cut(&fs, cdb_test_db, length);
 		DD_EXPECT_STATUS(t, DD_MALFORMED, cdb_test_open_status(t, &fs, cdb_test_db, cdb_test_cache_pages, true));
 		DD_EXPECT_STATUS(t, DD_MALFORMED, cdb_test_open_status(t, &fs, cdb_test_db, cdb_test_cache_pages, false));
@@ -584,10 +922,18 @@ static void error_reporting(dd_test* t)
 
 static const dd_test_case cases[] = {
 	{"verify_clean", verify_clean},
+	{"verify_needs_a_free_cache_slot", verify_needs_a_free_cache_slot},
 	{"page_checksum_detects_corruption", page_checksum_detects_corruption},
 	{"leaf_cycle_ends_scans", leaf_cycle_ends_scans},
 	{"leaf_cycle_ends_lookups", leaf_cycle_ends_lookups},
 	{"free_list_out_of_range_is_refused", free_list_out_of_range_is_refused},
+	{"verify_finds_free_page_in_use", verify_finds_free_page_in_use},
+	{"verify_finds_swapped_index_nodes", verify_finds_swapped_index_nodes},
+	{"verify_finds_node_without_height", verify_finds_node_without_height},
+	{"verify_finds_node_left_out", verify_finds_node_left_out},
+	{"verify_finds_overlapping_values", verify_finds_overlapping_values},
+	{"verify_finds_directory_slot_out_of_place", verify_finds_directory_slot_out_of_place},
+	{"drop_refuses_another_symbols_nodes", drop_refuses_another_symbols_nodes},
 	{"crc32_paths_agree", crc32_paths_agree},
 	{"handle_invariants_hold", handle_invariants_hold},
 	{"open_preserves_foreign_files", open_preserves_foreign_files},

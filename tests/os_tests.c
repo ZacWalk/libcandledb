@@ -1,5 +1,6 @@
 /* os_tests.c - the operating system's host (candledb_os.h) on real files, made in the test's own working folder and
-   removed again: a round trip, two handles on one file, UTF-8 names, backups, and files that are not databases.
+   removed again: a round trip, two handles on one file, UTF-8 names, backups, files that are not databases, a folder
+   that is refused, and an offset past INT64_MAX.
    SPDX-License-Identifier: MIT */
 
 #include "cdb_test.h"
@@ -189,6 +190,7 @@ static void os_backup_refuses_its_own_file(dd_test* t)
 {
 	cdb_os os;
 	cdb_db* db;
+	cdb_stats stats;
 	uint64_t size;
 	os.alloc = t->alloc;
 	os_clean(&os, os_db);
@@ -221,8 +223,10 @@ static void os_backup_refuses_its_own_file(dd_test* t)
 		os_clean(&os, os_copy);
 	}
 	DD_EXPECT_OK(t, cdb_backup(db, dd_string_cstr(os_copy), NULL));
+	cdb_stats_get(db, &stats);
 	cdb_test_close(t, db);
-	DD_EXPECT_EQ_U64(t, size, os_size(&os, os_copy));
+	/* The extent alone: not the undo journal's space past it. */
+	DD_EXPECT_EQ_U64(t, stats.total_pages * CDB_PAGE_SIZE, os_size(&os, os_copy));
 	DD_EXPECT_EQ_U64(t, 1500, os_count(t, &os, os_copy, 71));
 	DD_EXPECT_EQ_U64(t, 1500, os_count(t, &os, os_db, 71));
 	os_clean(&os, os_db);
@@ -251,12 +255,53 @@ static void os_foreign_and_missing_files(dd_test* t)
 	os_clean(&os, os_db);
 }
 
+/* A folder is DD_IS_DIRECTORY to open, read or write, through the host and as a store, and nothing is made of it. The
+   test's own folder is one. */
+static void os_folder_is_refused(dd_test* t)
+{
+	cdb_os os;
+	cdb_host host;
+	cdb_file file;
+	cdb_db* db = NULL;
+	os.alloc = t->alloc;
+	host = cdb_os_host(&os);
+	DD_EXPECT_STATUS(t, DD_IS_DIRECTORY, host.open(host.ctx, dd_string_cstr("."), CDB_OPEN_READ, &file, NULL));
+	DD_EXPECT_STATUS(t, DD_IS_DIRECTORY, host.open(host.ctx, dd_string_cstr("."), CDB_OPEN_WRITE, &file, NULL));
+	DD_EXPECT_STATUS(t, DD_IS_DIRECTORY, os_open_status(t, &os, ".", true, &db));
+	DD_EXPECT_STATUS(t, DD_IS_DIRECTORY, os_open_status(t, &os, ".", false, &db));
+	DD_EXPECT(t, db == NULL);
+}
+
+/* An offset past INT64_MAX is DD_TOO_LARGE for a read and for a write, before the system is asked anything. */
+static void os_offset_beyond_int64_is_too_large(dd_test* t)
+{
+	cdb_os os;
+	cdb_host host;
+	cdb_file file;
+	uint8_t byte = 0;
+	size_t got = 0;
+	os.alloc = t->alloc;
+	os_clean(&os, os_db);
+	host = cdb_os_host(&os);
+	if (DD_EXPECT_OK(t, host.open(host.ctx, dd_string_cstr(os_db), CDB_OPEN_WRITE, &file, NULL)))
+	{
+		DD_EXPECT_STATUS(t, DD_TOO_LARGE,
+		                 file.reader.read_at(file.reader.ctx, (uint64_t)INT64_MAX, dd_slice_u8_make(&byte, 1), &got));
+		DD_EXPECT_STATUS(t, DD_TOO_LARGE,
+		                 file.writer.write_at(file.writer.ctx, (uint64_t)INT64_MAX, dd_view_u8_make(&byte, 1)));
+		host.close(host.ctx, &file);
+	}
+	os_clean(&os, os_db);
+}
+
 static const dd_test_case cases[] = {
 	{"os_round_trip", os_round_trip},
 	{"os_two_handles", os_two_handles},
 	{"os_utf8_paths", os_utf8_paths},
 	{"os_backup_refuses_its_own_file", os_backup_refuses_its_own_file},
 	{"os_foreign_and_missing_files", os_foreign_and_missing_files},
+	{"os_folder_is_refused", os_folder_is_refused},
+	{"os_offset_beyond_int64_is_too_large", os_offset_beyond_int64_is_too_large},
 };
 
 const dd_test_suite cdb_os_suite = {"os", cases, sizeof cases / sizeof cases[0]};

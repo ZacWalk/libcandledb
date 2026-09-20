@@ -41,6 +41,9 @@ typedef struct cdb_mem_file
 	uint8_t* bytes; /* from the file system's allocator */
 	size_t len;
 	size_t cap;
+	uint8_t* durable; /* with cdb_mem_fs_track: the bytes as of the last flush */
+	size_t durable_len;
+	size_t durable_cap;
 	uint32_t shared;    /* shared locks held, over every handle */
 	uint32_t exclusive; /* exclusive locks held: 0 or 1 */
 	bool used;
@@ -78,8 +81,12 @@ typedef struct cdb_mem_fs
 	uint64_t opens;
 	uint64_t closes;
 	uint64_t sleeps_ms;
+	uint64_t kill_at;    /* the write or flush the process dies at, from 1; 0: none */
+	uint64_t kill_calls; /* the writes and flushes since cdb_mem_fs_kill */
 	uint32_t conflicts;
-	uint32_t pad;
+	bool tracked;
+	bool killed;       /* the process has died: every call fails */
+	bool fault_landed; /* a write a fault fails reaches the file all the same */
 } cdb_mem_fs;
 
 void cdb_mem_fs_init(cdb_mem_fs* fs, const dd_allocator* alloc);
@@ -88,6 +95,16 @@ cdb_host cdb_mem_host(cdb_mem_fs* fs);
 
 /* Fails the nth call of op from now (CDB_MEM_NONE: none). */
 void cdb_mem_fs_fault(cdb_mem_fs* fs, cdb_mem_op op, uint64_t nth);
+
+/* From now on each flush records the file as it is, for cdb_mem_fs_crash; the files as they are count as flushed. */
+void cdb_mem_fs_track(cdb_mem_fs* fs);
+
+/* The process dies at the nth write or flush from now (0: none): that call and every later one fails. */
+void cdb_mem_fs_kill(cdb_mem_fs* fs, uint64_t nth);
+
+/* What the storage holds after a power cut, chosen by seed: 0 keeps every write, 1 only what was flushed, and any
+   other keeps or loses each page, or each sector of it, and the file's growth, at random. Calls succeed again. */
+void cdb_mem_fs_crash(cdb_mem_fs* fs, uint64_t seed);
 
 /* A file's bytes, to read or damage; empty when there is none. Valid until the file next grows. */
 dd_slice_u8 cdb_mem_fs_bytes(cdb_mem_fs* fs, const char* name);
@@ -201,6 +218,7 @@ extern const dd_test_suite cdb_fixed_suite;
 extern const dd_test_suite cdb_integrity_suite;
 extern const dd_test_suite cdb_api_suite;
 extern const dd_test_suite cdb_fault_suite;
+extern const dd_test_suite cdb_crash_suite;
 extern const dd_test_suite cdb_memory_suite;
 extern const dd_test_suite cdb_host_suite;
 extern const dd_test_suite cdb_os_suite;

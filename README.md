@@ -9,10 +9,9 @@ can grow beyond RAM. The file format is little-endian and uses CRC-32C checksums
 
 ## Status
 
-**Pre-1.0, file format v7.** This build reads and writes v7 only. A batch rejected before commit leaves committed data
-unchanged, but **v7 is not crash-atomic**: a crash or I/O failure during commit can leave partial changes even if the
-file opens and `cdb_verify` passes. Keep the upstream source or a trusted backup. After an interrupted commit, restore
-or rebuild before trusting the data or resuming from the stored ingest cursor.
+**Pre-1.0, file format v7.** This build reads and writes v7 only. A synced commit is all or nothing: after a crash or an
+I/O failure the store holds the commit before or the one interrupted, whole, with its ingest cursor. Commits made with
+`CDB_WRITE_NOSYNC` do not have that guarantee. Keep the upstream source or a trusted backup.
 
 `cdb_backup` stages and flushes a copy before publishing it at a new path. If the destination exists, it returns
 `DD_EXISTS` without replacing it. Backup does not verify the source. See

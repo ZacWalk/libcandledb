@@ -119,6 +119,7 @@ if(CANDLEDB_TESTS)
         tests/candledb_tests_main.c
         tests/cdb_test.c
         tests/cdb_test.h
+        tests/crash_tests.c
         tests/dd_test.h
         tests/fault_tests.c
         tests/fixed_tests.c
@@ -149,7 +150,7 @@ if(CANDLEDB_TESTS)
         add_test(NAME ${name} COMMAND ${ARGN} WORKING_DIRECTORY "${directory}")
     endfunction()
 
-    set(candledb_suites basic retention spill keys scan fixed integrity api fault memory host os)
+    set(candledb_suites basic retention spill keys scan fixed integrity api fault crash memory host os)
     foreach(suite IN LISTS candledb_suites)
         candledb_add_test(candledb-${suite} candledb_tests "${suite}.*")
         set_tests_properties(candledb-${suite} PROPERTIES LABELS "candledb;headless" TIMEOUT 300)
@@ -157,9 +158,12 @@ if(CANDLEDB_TESTS)
     candledb_add_test(candledb-audit candledb_tests_audit)
     set_tests_properties(candledb-audit PROPERTIES LABELS "candledb;headless;audit" TIMEOUT 600)
     # A leaked page pin goes unseen in the suites' 32 MiB caches, and fails some later write with DD_LIMIT once the
-    # clock sweep runs out of victims; caches of 16 and 32 pages find it at once.
-    candledb_add_test(candledb-cache16 candledb_tests --cache 16)
-    candledb_add_test(candledb-cache32 candledb_tests --cache 32)
+    # clock sweep runs out of victims; caches of 16 and 32 pages find it at once. The crash suite is slow, and chooses its
+    # own cache sizes.
+    list(TRANSFORM candledb_suites APPEND ".*" OUTPUT_VARIABLE candledb_lowmem_suites)
+    list(REMOVE_ITEM candledb_lowmem_suites "crash.*")
+    candledb_add_test(candledb-cache16 candledb_tests --cache 16 ${candledb_lowmem_suites})
+    candledb_add_test(candledb-cache32 candledb_tests --cache 32 ${candledb_lowmem_suites})
     set_tests_properties(candledb-cache16 candledb-cache32 PROPERTIES LABELS "candledb;headless;lowmem" TIMEOUT 600)
 
     # The vendored dd.h and dd_test.h are dd's own (cmake/dd-h.cmake).

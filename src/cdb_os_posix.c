@@ -43,7 +43,10 @@ static dd_status os_status(int code)
 	case EROFS: return DD_ACCESS_DENIED;
 	case EEXIST: return DD_EXISTS;
 	case EISDIR: return DD_IS_DIRECTORY;
-	case ENOSPC: return DD_LIMIT;
+	case ENOSPC:
+	case EDQUOT:
+	case EFBIG: return DD_LIMIT;
+	case ENAMETOOLONG: return DD_TOO_LARGE;
 	default: return DD_IO;
 	}
 }
@@ -122,7 +125,7 @@ static dd_status file_write_at(void* ctx, uint64_t offset, dd_view_u8 data)
 				continue;
 			}
 			f->last_errno = errno;
-			return os_status(errno) == DD_LIMIT ? DD_LIMIT : DD_IO;
+			return os_status(f->last_errno);
 		}
 		if (n == 0)
 		{
@@ -144,7 +147,7 @@ static dd_status file_resize(void* ctx, uint64_t size)
 	if (ftruncate(f->fd, (off_t)size) != 0)
 	{
 		f->last_errno = errno;
-		return DD_IO;
+		return os_status(f->last_errno);
 	}
 	return DD_OK;
 }
@@ -267,6 +270,7 @@ static dd_status host_open(void* ctx, dd_string path, cdb_open_mode mode, cdb_fi
 	else
 	{
 		int code;
+		struct stat info;
 		do
 		{
 			f->fd = open(name, flags | O_CLOEXEC, 0644);
@@ -275,6 +279,11 @@ static dd_status host_open(void* ctx, dd_string path, cdb_open_mode mode, cdb_fi
 		if (f->fd < 0)
 		{
 			s = os_fail(error, code, "the file could not be opened");
+		}
+		else if (fstat(f->fd, &info) == 0 && S_ISDIR(info.st_mode))
+		{
+			(void)close(f->fd);
+			s = dd_fail(error, DD_IS_DIRECTORY, dd_string_cstr("the path names a folder"));
 		}
 	}
 	dd_free(os->alloc, name, path.len + 1);

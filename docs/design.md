@@ -15,7 +15,7 @@ This document says how the store is built, what it promises, and why. [api.md](a
 | [include/candledb.h](../include/candledb.h) | The public API: the store, batches, scans, the host table, constants |
 | [include/candledb_os.h](../include/candledb_os.h) | `cdb_os_host` and `cdb_os_remove`: the operating system's host |
 | [src/candledb.c](../src/candledb.c) | The engine: the format, cache, transactions, index, leaves, scans and checks |
-| [src/cdb_base.h](../src/cdb_base.h) | Private: `CDB_CHECK`, the CRC-32C entry points, the audit hook |
+| [src/cdb_base.h](../src/cdb_base.h) | Private: `CDB_CHECK`, the CRC-32C entry points, the audit hook, the test hooks |
 | [src/cdb_base.c](../src/cdb_base.c) | `cdb_trap`, and the table-driven CRC-32C that is the reference |
 | `src/cdb_crc_sse42.c`, `src/cdb_cpu_x64.c` | On x64: CRC-32C by the SSE4.2 instruction, and the CPUID check for it |
 | `src/cdb_crc_portable.c` | Elsewhere: no instruction, so the table serves |
@@ -38,9 +38,9 @@ caller fills, and takes memory only from blocks and allocators the caller passes
 ([memory](../../dd/docs/memory.md#instances-one-block)).
 
 - **The store** is one block: the handle, the page cache (`cache_pages` pages of 64 KiB, at least
-  `CDB_MIN_CACHE_PAGES`), its slots, a hash table of page ids, the flush order, and one scratch page for compaction,
-  formatting and backup. `cdb_db_size` sizes it, `cdb_db_init` lays it out in the caller's memory, and
-  `cdb_db_create` and `cdb_db_destroy` take it from an allocator and give it back.
+  `CDB_MIN_CACHE_PAGES`), its slots, a hash table of page ids, the flush order, one scratch page for compaction,
+  formatting and backup, and one page for the undo journal's directory. `cdb_db_size` sizes it, `cdb_db_init` lays it
+  out in the caller's memory, and `cdb_db_create` and `cdb_db_destroy` take it from an allocator and give it back.
 - **A batch** is one block of entries and bytes (64 and 4096 when its config says 0). Made without an allocator, it
   refuses an entry past its block with `DD_LIMIT`; with one, it grows through it. `cdb_batch_clear` keeps the growth
   and `cdb_batch_free` gives it back.
@@ -151,28 +151,52 @@ existing page it changes stays in the cache until the commit.
 that a rollback, or a reader on the older meta, still needs. A fresh page lies past the extent the last commit
 published, so nothing reaches it until a meta naming it is written: a rollback forgets it, and so does a crash.
 
-At commit, `cache_flush_all` writes the dirty pages in page order, so the storage sees sequential writes it can
+At commit, `cache_flush` writes the dirty pages in page order, so the storage sees sequential writes it can
 coalesce. When another handle has committed, the next call drops this handle's clean, unpinned pages, which the other
 writer may have rewritten; while nothing commits, the cache is kept from call to call.
 
 ## Durability and crash safety
 
-`txn_commit` writes every dirty page, flushes, writes the inactive meta - the new `txn_id`, extent, free list and
-user metadata - straight to the file, flushes again, and makes that meta the active one. The meta pages are never
-cached. On open, and before every call, the store reads both metas and takes the valid one with the higher `txn_id`
-(A on a tie); a valid meta has the magic and its checksum.
+A synced commit is all or nothing: after a crash, a power cut or an I/O failure at any point of it, the store holds the
+commit before or this one, whole, its user metadata with it. That needs storage which keeps what it flushed.
+
+`txn_commit` works in this order:
+
+1. Write the pages allocated past the last commit's extent, and the **undo journal**: a copy of every existing page the
+   commit changes, as the last commit left it. Flush.
+2. Write the changed pages in place. Flush.
+3. Write the inactive meta - the new `txn_id`, extent, free list and user metadata. Flush, and make it the active one.
+
+A commit that changes no existing page has no journal and no second flush. The meta pages are never cached. On open, and
+before every call, the store reads both metas and takes the valid one with the higher `txn_id` (A on a tie); a valid
+meta has the magic and its checksum.
+
+**The journal** lies at the end of the file, past the new extent: the page images, then directory pages (`undo_page`)
+that name each image's page and check it, the last of them the last page of the file. It names the meta it returns to by
+`txn_id` and checksum, so it is pending only while that meta is the active one, and the commit's own meta retires it.
+Nothing is changed in place until the journal is flushed, so one that is torn or incomplete is ignored. The area is
+reused, and a file is larger than its extent by the most a commit has needed.
+
+**An image is checked by `undo_check`, not a CRC of the page.** A page ends with its own CRC, and a CRC run over data
+and then its CRC is the same for every sound page: an older journal's image left in the same place would pass.
+
+**Recovery.** The next writer, or a writable open, copies the images back, flushes, and then retires the journal;
+stopped partway, it is done again. A read-only handle changes nothing: `io_read` takes each such page from the journal
+instead.
 
 | The commit stops | The next open finds |
 | --- | --- |
 | Before it starts, after spills | The previous commit, whole; the spilled pages lie past its extent |
-| While writing the data pages | The previous meta over pages partly changed in place: a mix |
-| After the first flush, before the meta is whole | The previous meta over changed pages; a torn meta fails its CRC |
-| After the meta, before the second flush | The new commit, or the mix, as the storage kept the meta |
-| After the second flush | The new commit, whole |
+| While writing the new pages and the journal | The previous commit, whole; nothing it uses has changed |
+| After the first flush, before the meta is whole | The previous commit, whole, through the journal; a torn meta fails its CRC |
+| After the meta, before the last flush | The new commit or the previous one, whole, as the storage kept the meta |
+| After the last flush | The new commit, whole |
 
-A handle that stays open reads the same once it next takes the lock. A commit that fails once started drops the
-handle's whole cache, which may not match the file, and rereads the metas; writes that reached the file are not
-undone. A failure before the commit drops only the transaction's changed and fresh pages.
+A handle that stays open reads the same once it next takes the lock. A commit that fails once started drops the handle's
+whole cache, which may not match the file, and rereads the metas and the journal; it holds one commit whole. When the
+meta's own write or flush failed, the handle's next write first writes and flushes the active meta again, since the
+journal's space cannot be reused until that is settled. A failure before the commit drops only the transaction's changed
+and fresh pages.
 
 - **The checksums** turn a torn or damaged page into `DD_MALFORMED` on the read that meets it, never a wrong answer.
 - **The extent** must fit the file: a file shorter than its active meta's extent is refused with `DD_MALFORMED`.
@@ -183,16 +207,17 @@ undone. A failure before the commit drops only the transaction's changed and fre
 
 ### What v7 cannot recover
 
-- **Pages changed in place.** A commit that stops before its meta is whole leaves the previous meta over a mix of old
-  and new pages. The file opens, `cdb_verify` may report it damaged, and nothing repairs it.
-- **The user metadata.** It lives in the meta page, so after such a stop it names the previous commit while the
-  leaves may hold part of the next: an ingest cursor kept there does not match the records.
-- **`CDB_WRITE_NOSYNC`** skips both flushes, so the storage may keep the writes in any order: an interruption can lose
-  commits or damage the file.
-- **A failed second flush** is ambiguous: the call reports it, and the file holds the new commit or the mix.
+- **`CDB_WRITE_NOSYNC`** writes no journal and flushes nothing. The process dying partway leaves the previous meta over
+  a mix of old and new pages, and a power cut before the next `cdb_sync` can lose commits or damage the file, as the
+  storage may keep the writes in any order.
+- **A failed last flush, then another handle.** The call reports the failure, and the file holds the new commit or the
+  previous one. The handle that failed settles it before writing again; a handle opened after, or another process, takes
+  the meta it reads as durable, and a power cut during its next commit could then find neither whole.
+- **A build without the journal.** The format is still v7, and an older build opens a file with a journal pending
+  without seeing it: it reads the mix, and a commit on top makes the mix permanent. Open the file with this build first.
 - **`cdb_sync`** flushes completed writes under the exclusive lock; it repairs nothing.
 
-After such a failure, restore a copy from `cdb_backup` or rebuild from the source before trusting the data or a cursor.
+After any of these, restore a copy from `cdb_backup` or rebuild from the source before trusting the data or a cursor.
 
 ## Scans
 
@@ -209,7 +234,8 @@ key it gave (a merge from the last `(time, seq, symbol)`), so it reads what is c
 rereading the metas. A page or I/O failure met while positioning or reading stops the iterator instead, and
 `cdb_iter_status` says why it stopped (`DD_OK` at the end of the range). A merge stops as soon as any input fails; it
 does not fill the rest of its chunk from the other inputs. `cdb_iter_seek` repositions a single-symbol scan and
-clears its status.
+clears its status. A target before the range's start in the scan's direction is clamped to that start, so the walk
+never yields a record outside the range; a target past the far end yields nothing.
 
 ## The host
 
@@ -227,15 +253,16 @@ writer's `resize` is never called. The tests fill one from memory; `candledb_os`
 | Publish | `MoveFileEx` with write-through, never replacing | `link()`, so the file system needs hard links |
 
 Both hosts lock per handle, so two handles in one process contend as two processes do. Every process on one file must
-use the same lock protocol. A path holding a NUL is `DD_INVALID_ARGUMENT`. A backup is staged in the destination's
-folder, so publishing it is a rename or a link within one file system, not a copy. On Windows the stage is a folder of
-its own so that not even a short-name alias exposes the staged file at the final path; on POSIX the directory is not
-flushed after publishing.
+use the same lock protocol. A path holding a NUL is `DD_INVALID_ARGUMENT`, and opening a path that names a folder is
+`DD_IS_DIRECTORY` on both hosts. A backup is staged in the destination's folder, so publishing it is a rename or a link
+within one file system, not a copy. On Windows the stage is a folder of its own so that not even a short-name alias
+exposes the staged file at the final path; on POSIX the directory is not flushed after publishing.
 
 **Backups.** `cdb_backup` takes the shared lock, opens a stage (`CDB_OPEN_STAGE`), copies the committed extent raw,
-flushes it, unlocks, and then publishes it at the path, which must not exist: an existing entry is `DD_EXISTS`, and
-the destination is not changed. A host without `publish` gives `DD_UNSUPPORTED`. A failure leaves no copy, and commits
-after the copy do not reach it. The backup does not verify the source; run `cdb_verify` for that.
+through a pending journal if there is one, flushes it, unlocks, and then publishes it at the path, which must not exist:
+an existing entry is `DD_EXISTS`, and the destination is not changed. A host without `publish` gives `DD_UNSUPPORTED`. A
+failure leaves no copy, and commits after the copy do not reach it. The backup does not verify the source; run
+`cdb_verify` for that.
 
 ## Errors
 
@@ -252,18 +279,35 @@ Errors follow [the C rules](../../dd/docs/c.md#errors-and-checks): a call return
 - **Open checks the metas and the extent; `cdb_verify` checks the rest**: leaf chains, ordering, counters, the index
   and the free list, under the shared lock. It returns `DD_MALFORMED` when it finds errors, and its report keeps the
   first. `cdb_stats_get` takes no lock and walks the free list as best it can.
+- **Every data page has one owner**: a root, a leaf, a node page of one symbol, or the free list. `cdb_verify` maps
+  ownership at two bits a page in cache slots it borrows for the walk, so a page claimed twice or by nothing is an
+  error. When the map cannot cover the file at once, it walks the file again for each further window. Pinned and dirty
+  slots are never borrowed; when the last slot is one of them, the file has data pages, and nothing can be lent, verify
+  returns `DD_LIMIT` rather than check no owner and pass. The index is
+  checked in step with the leaf chain: each leaf's node is the next at level 0 and at every level below its height,
+  names that leaf and its first key, lies in one of the symbol's node pages, and no level holds a node past the last
+  leaf. Each directory slot must be the one a lookup reaches, and no two values in a leaf may overlap.
+- **Mutations check the links they follow before changing anything**: an unlink checks the neighbours' back-links and
+  that the node is the one its predecessors reach, and a drop checks every page it frees belongs to the symbol. A
+  mismatch is `DD_MALFORMED`, with the file unchanged.
 
 ## Tests
 
 The suites run in memory, on `cdb_mem_fs` ([tests/cdb_test.h](../tests/cdb_test.h)): up to 8 files and 16 handles, a
-lock that never waits (a lock that would wait is `DD_TIMEOUT` and a counted conflict), and helpers that flip a bit,
-cut a file, or count the locks held. `cdb_mem_fs_fault` fails the nth call of one kind - size, read, write, flush,
-lock or publish. A `cdb_fixture` opens a store on it, and every allocation comes from the test's tally, so a leak
-fails the test ([allocation](../../dd/docs/testing.md#allocation)). Only the `os` suite makes real files, in its test's
-folder. What the crash and durability tests prove:
+lock that never waits (a lock that would wait is `DD_TIMEOUT` and a counted conflict), and helpers that flip a bit, cut
+a file, or count the locks held. `cdb_mem_fs_fault` fails the nth call of one kind - size, read, write, flush, lock or
+publish. `cdb_mem_fs_kill` ends the process at its nth write or flush, and `cdb_mem_fs_crash` cuts the power: each write
+since the last flush is kept, lost or torn as a seed chooses. A `cdb_fixture` opens a store on it, and every allocation
+comes from the test's tally, so a leak fails the test ([allocation](../../dd/docs/testing.md#allocation)). Only the `os`
+suite makes real files, in its test's folder. What the crash and durability tests prove:
 
 | Test | What it proves |
 | --- | --- |
+| `crash.batch_is_whole`, `crash.spilled_batch_is_whole` | A batch stopped at any write or flush leaves one commit whole |
+| `crash.retention_is_whole`, `crash.symbols_are_whole` | So do a truncate, a range delete, a drop and a define |
+| `crash.recovery_is_restartable` | Recovery stopped at any write or flush is done again |
+| `crash.open_readers_see_through_it` | A reader already open, and its backup, see one commit whole |
+| `crash.failed_call_then_crash` | After a failed write or flush the handle holds one commit, and a crash in its next keeps it |
 | `spill.crash_safety_torn_meta` | With one meta zeroed the store opens on the other; with both, `DD_MALFORMED` |
 | `spill.spill_with_rollback` | A duplicate after spilling is `DD_EXISTS`, and the count is unchanged |
 | `spill.spill_aborted_then_reopen` | Pages spilled by a failed write are unreachable after reopening |
@@ -276,19 +320,19 @@ folder. What the crash and durability tests prove:
 | `integrity.open_preserves_foreign_files` | Text, zeros and damaged files are `DD_MALFORMED` and unchanged |
 | `integrity.open_checks_extent_and_retries_format` | A short file is refused; an interrupted format formats again |
 
-`fault.io_write_failure_unwinds` asserts what the engine guarantees: only a fault before any write reaches the file
-leaves the store atomic. `candledb-cache16` and `candledb-cache32` run every suite with a cache of 16 and 32 pages,
-where a leaked pin fails at once, and `candledb-audit` runs them over `candledb_audit`.
+`candledb-cache16` and `candledb-cache32` run every suite but `crash`, which sets its own, with a cache of 16 and 32
+pages, where a leaked pin fails at once, and `candledb-audit` runs them all over `candledb_audit`.
 
 ## Where this lives
 
 - [include/candledb.h](../include/candledb.h): the contracts, constants and flags; `CDB_MAGIC`, `CDB_FORMAT_VERSION`.
-- [src/candledb.c](../src/candledb.c): the layouts `meta_page`, `symdir_slot`, `freelist_header`, `root_page` and
-  `leaf_header`; the cache `page_pin`, `cache_evict` and `cache_flush_all`; the transactions `write_begin`,
-  `read_begin`, `txn_commit`, `txn_discard` and `db_refresh_meta`; opening `db_load`, `db_blank` and
-  `db_format_fresh`; the index `symdir_lookup`, `leaf_repack_put` and `leaf_rekey`; scans `iter_start` and
-  `iter_refill`; `backup_pages`, `cdb_verify` and `cdb_debug_check`.
-- [src/cdb_base.h](../src/cdb_base.h): `CDB_CHECK`, the checksum and the audit hook.
+- [src/candledb.c](../src/candledb.c): the layouts `meta_page`, `undo_page`, `symdir_slot`, `freelist_header`,
+  `root_page` and `leaf_header`; the journal `undo_write`, `undo_find`, `undo_apply` and `io_read`; the cache
+  `page_pin`, `cache_evict` and `cache_flush`; the transactions `write_begin`, `write_recover`, `read_begin`,
+  `txn_commit`, `txn_discard` and `db_refresh_meta`; opening `db_load`, `db_blank` and `db_format_fresh`; the index
+  `symdir_lookup`, `leaf_repack_put` and `leaf_rekey`; scans `iter_start` and `iter_refill`; `backup_pages`,
+  `cdb_verify` and `cdb_debug_check`.
+- [src/cdb_base.h](../src/cdb_base.h): `CDB_CHECK`, the checksum, the audit hook and the test hooks.
 - [src/cdb_os_win.c](../src/cdb_os_win.c) and [src/cdb_os_posix.c](../src/cdb_os_posix.c): the operating system's
   host.
 - [CMakeLists.txt](../CMakeLists.txt): the targets, the checksum files, the suites and the checks.

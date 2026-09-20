@@ -32,7 +32,7 @@ under `build\x64-windows\<config>\tests`.
 - **`include/candledb.h`** is the public API and its contracts; **`include/candledb_os.h`** is the operating system's
   host, a target of its own (`candledb_os`) that the engine never links.
 - **`src/candledb.c`** is the whole engine. `src/cdb_base.h` is private to the library and its tests: `CDB_CHECK`,
-  the CRC-32C entry points and the audit hook.
+  the CRC-32C entry points, the audit hook and the test hooks that pin a cache page.
 - **The engine builds twice**: `candledb`, and for the tests `candledb_audit`, which audits the structure at the end of
   every mutating call (`src/cdb_audit_on.c`), so a leaked pin fails the call that leaked it.
 - **`tests/cdb_test.h`** holds `cdb_mem_fs`, an in-memory host that injects faults, and `cdb_fixture`. Every suite but
@@ -73,8 +73,9 @@ under `build\x64-windows\<config>\tests`.
   `pwsh dd/sync.ps1` from the workspace root.
 - **Never:** call `malloc` or the operating system from `src/candledb.c`; take memory from the caller, and reach files
   through `cdb_host`.
-- **Never:** describe a commit as crash-atomic; state what
-  [design.md](docs/design.md#durability-and-crash-safety) shows a reader may see.
+- **Never:** write an existing page in place before the undo journal that holds its old bytes is flushed, or claim more
+  for a commit than [design.md](docs/design.md#durability-and-crash-safety) states; run `-R candledb-crash` after
+  touching either.
 
 ## Before finishing
 

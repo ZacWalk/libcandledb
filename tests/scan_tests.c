@@ -647,6 +647,159 @@ static void iter_seek_nonblocking_survives_commit(dd_test* t)
 	cdb_fixture_close(t, &f);
 }
 
+/* Sends a single-symbol walk to (time, seq) and checks its next record is (time, seq). */
+static void expect_next(dd_test* t, cdb_iter* it, uint64_t time, uint32_t seq)
+{
+	cdb_record r;
+	if (DD_EXPECT(t, cdb_iter_next(it, &r)))
+	{
+		DD_EXPECT_EQ_U64(t, time, r.time);
+		DD_EXPECT_EQ_U64(t, seq, r.seq);
+	}
+}
+
+/* Checks the walk has ended, and ended cleanly: no record, and DD_OK. */
+static void expect_ended(dd_test* t, cdb_iter* it)
+{
+	cdb_record r;
+	DD_EXPECT(t, !cdb_iter_next(it, &r));
+	DD_EXPECT_OK(t, cdb_iter_status(it, NULL));
+}
+
+/* Symbol 96 holds a record at every time in [0, 100), at seq 0 and at seq UINT32_MAX, so a walk that strayed outside
+   [20, 80] would be seen. */
+static void seed_both_seqs(dd_test* t, cdb_fixture* f)
+{
+	uint8_t payload[16];
+	cdb_batch* b = cdb_test_batch(t);
+	uint64_t time;
+	memset(payload, 2, sizeof payload);
+	for (time = 0; b != NULL && time < 100; ++time)
+	{
+		DD_EXPECT_OK(t, cdb_test_put(b, 96, time, 0, payload, sizeof payload));
+		DD_EXPECT_OK(t, cdb_test_put(b, 96, time, UINT32_MAX, payload, sizeof payload));
+	}
+	if (b != NULL)
+	{
+		DD_EXPECT_OK(t, cdb_test_write(f->db, b));
+	}
+	cdb_test_batch_free(t, b);
+}
+
+/* A seek that lands outside [lo, hi] starts the walk at the range's near end in its direction, never at a record outside
+   the range: a forward seek before lo at (lo, 0), a reverse seek after hi at (hi, UINT32_MAX). A seek past the far end
+   yields nothing, with DD_OK, and a seek back into the range resumes. Both seqs are tried at each end. */
+static void iter_seek_clamps_to_range(dd_test* t)
+{
+	const uint64_t lo = 20;
+	const uint64_t hi = 80;
+	cdb_fixture f;
+	cdb_iter* it;
+	uint32_t pass;
+	if (!cdb_fixture_open(t, &f, 0))
+	{
+		return;
+	}
+	seed_both_seqs(t, &f);
+	for (pass = 0; pass < 2; ++pass)
+	{
+		uint32_t mode = pass != 0 ? (uint32_t)CDB_SCAN_NONBLOCKING : 0u;
+		it = cdb_test_scan(t, f.db, 96, lo, hi, mode);
+		if (it != NULL)
+		{
+			DD_EXPECT_OK(t, cdb_iter_seek(it, lo - 10, 0, NULL));
+			expect_next(t, it, lo, 0);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, lo - 10, UINT32_MAX, NULL));
+			expect_next(t, it, lo, 0);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, lo, UINT32_MAX, NULL));
+			expect_next(t, it, lo, UINT32_MAX);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, hi, 0, NULL));
+			expect_next(t, it, hi, 0);
+			expect_next(t, it, hi, UINT32_MAX);
+			expect_ended(t, it);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, hi + 1, 0, NULL));
+			expect_ended(t, it);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, hi + 1000, UINT32_MAX, NULL));
+			expect_ended(t, it);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, lo + 5, 0, NULL));
+			expect_next(t, it, lo + 5, 0);
+			cdb_test_iter_free(t, it);
+		}
+		it = cdb_test_scan(t, f.db, 96, lo, hi, (uint32_t)CDB_SCAN_REVERSE | mode);
+		if (it != NULL)
+		{
+			DD_EXPECT_OK(t, cdb_iter_seek(it, hi + 10, 0, NULL));
+			expect_next(t, it, hi, UINT32_MAX);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, hi + 10, UINT32_MAX, NULL));
+			expect_next(t, it, hi, UINT32_MAX);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, hi, 0, NULL));
+			expect_next(t, it, hi, 0);
+			expect_next(t, it, hi - 1, UINT32_MAX);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, hi, UINT32_MAX, NULL));
+			expect_next(t, it, hi, UINT32_MAX);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, lo - 1, UINT32_MAX, NULL));
+			expect_ended(t, it);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, 0, 0, NULL));
+			expect_ended(t, it);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, lo, 0, NULL));
+			expect_next(t, it, lo, 0);
+			expect_ended(t, it);
+			cdb_test_iter_free(t, it);
+		}
+	}
+	cdb_fixture_close(t, &f);
+}
+
+/* A nonblocking walk sent outside its range, then made to resume by a commit, resumes at the range's edge: the clamp
+   applies to the resume point as well as to the seek. */
+static void iter_seek_clamps_across_commit(dd_test* t)
+{
+	const uint64_t lo = 20;
+	const uint64_t hi = 80;
+	cdb_fixture f;
+	cdb_batch* b;
+	cdb_iter* it;
+	uint8_t payload[16];
+	uint32_t pass;
+	if (!cdb_fixture_open(t, &f, 0))
+	{
+		return;
+	}
+	seed_both_seqs(t, &f);
+	b = cdb_test_batch(t);
+	if (b == NULL)
+	{
+		cdb_fixture_close(t, &f);
+		return;
+	}
+	memset(payload, 3, sizeof payload);
+	for (pass = 0; pass < 2; ++pass)
+	{
+		uint32_t flags = (uint32_t)CDB_SCAN_NONBLOCKING | (pass != 0 ? (uint32_t)CDB_SCAN_REVERSE : 0u);
+		uint64_t target = pass != 0 ? hi + 10 : lo - 10;
+		it = cdb_test_scan(t, f.db, 96, lo, hi, flags);
+		if (it == NULL)
+		{
+			break;
+		}
+		DD_EXPECT_OK(t, cdb_iter_seek(it, target, 0, NULL));
+		DD_EXPECT_OK(t, cdb_test_put(b, 97, pass, 0, payload, sizeof payload));
+		DD_EXPECT_OK(t, cdb_test_write(f.db, b));
+		cdb_batch_clear(b);
+		if (pass != 0)
+		{
+			expect_next(t, it, hi, UINT32_MAX);
+		}
+		else
+		{
+			expect_next(t, it, lo, 0);
+		}
+		cdb_test_iter_free(t, it);
+	}
+	cdb_test_batch_free(t, b);
+	cdb_fixture_close(t, &f);
+}
+
 /* A symbol listed twice yields each record twice. When a commit lands after a chunk that ends between the two copies
    of a record, the resume must give the second copy rather than drop it. */
 static void scan_multi_duplicate_resume(dd_test* t)
@@ -816,6 +969,8 @@ static const dd_test_case cases[] = {
 	{"scan_reverse", scan_reverse},
 	{"iter_seek", iter_seek},
 	{"iter_seek_nonblocking_survives_commit", iter_seek_nonblocking_survives_commit},
+	{"iter_seek_clamps_to_range", iter_seek_clamps_to_range},
+	{"iter_seek_clamps_across_commit", iter_seek_clamps_across_commit},
 	{"scan_multi_duplicate_resume", scan_multi_duplicate_resume},
 	{"scan_null_is_diagnosed", scan_null_is_diagnosed},
 };

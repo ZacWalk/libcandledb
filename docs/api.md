@@ -48,15 +48,15 @@ operating system's host, is its contract, beside its exact signature; how the ca
 | `DD_EXISTS` | a key put twice, or already stored, without `CDB_PUT_OVERWRITE`; a backup's destination |
 | `DD_INVALID_ARGUMENT` | a null, a reversed range, a malformed scan, a value too long or not its symbol's width |
 | `DD_TOO_SMALL` | a buffer too short, with the length or count it needs written; a block too small or unaligned |
-| `DD_TOO_LARGE` | a cache, batch, scan or staging path too large to size; a file offset beyond `INT64_MAX` |
-| `DD_LIMIT` | a budget spent: a batch's block, the metadata, the directory, the page ids, the cache, the disk |
+| `DD_TOO_LARGE` | a cache, batch, scan or staging path too large to size; a file offset beyond `INT64_MAX`; a path the system refuses for its length |
+| `DD_LIMIT` | a budget spent: a batch's block, the metadata, the directory, the page ids, the cache (verify needs a free slot), the disk |
 | `DD_ACCESS_DENIED` | a write to a read-only store; an exclusive call under this handle's blocking scan; the system |
 | `DD_MALFORMED` | a page that fails its checksum or a check; a file that is not a store of this format |
 | `DD_IO` | the host's read, write, flush or lock failed |
 | `DD_NO_MEMORY` | an allocator refused |
 | `DD_UNSUPPORTED` | a backup through a host without `publish`, or to a staged file it cannot write |
 | `DD_TIMEOUT` | `cdb_wait_for_txn` saw no commit in time |
-| `DD_IS_DIRECTORY` | a path that names a folder, on POSIX |
+| `DD_IS_DIRECTORY` | an open of a path that names a folder, on either host |
 
 **Results** go into the caller's memory: a value into a `dd_slice_u8`, with a `cdb_found` giving its key and length;
 `cdb_read_range`'s records and `cdb_list_symbols`'s ids into the caller's slice, which counts them when it is empty. A
@@ -91,6 +91,9 @@ header's first enum.
   `cdb_iter_next` returns false, `cdb_iter_status` says whether the range ended (`DD_OK`) or what failed. An empty
   range, or a symbol never written, is an iterator that yields nothing. A merged scan does not filter duplicate
   symbols.
+- **A seek is clamped to the range.** `cdb_iter_seek` on a single-symbol scan before `time_lo` in a forward scan resumes
+  at `(time_lo, 0)`, and past `time_hi` in a reverse scan at `(time_hi, UINT32_MAX)`, so no record outside the range is
+  yielded; a target past the far end yields nothing, with `cdb_iter_status` `DD_OK`. A merged scan does not seek.
 - **Open** loads the file under the shared lock when read-only, the exclusive one when writable, and keeps no lock.
   A writable open formats a missing or empty file, or one an interrupted format left; any other file it does not
   recognise is `DD_MALFORMED` and unchanged, as is a file shorter than its committed extent. Open is not a full check:
@@ -106,11 +109,11 @@ header's first enum.
   is there, the source included. It neither verifies nor repairs the source. A host without `publish` has no backups;
   one with it opens `CDB_OPEN_STAGE` as a private file, publishes without replacing, and removes leftover staging in
   `close` ([the host](design.md#the-host)).
-- **A commit is not crash-atomic.** A failure before the commit starts, such as a duplicate key, a wrong width or a
-  full cache, leaves the committed state unchanged. A crash or I/O failure during it can leave partial changes:
-  restore a trusted backup or rebuild from the source of record before trusting the data or the ingest cursor again
-  ([what a reader may see](design.md#durability-and-crash-safety)). `CDB_WRITE_NOSYNC` skips both flushes, and widens
-  that risk until a `cdb_sync`.
+- **A synced commit is all or nothing.** A failure before it starts, such as a duplicate key, a wrong width or a full
+  cache, leaves the committed state unchanged. After a crash or I/O failure during it, the store holds the commit before
+  or this one, whole, with the ingest cursor to match: reread the cursor and resume from it
+  ([what a reader may see](design.md#durability-and-crash-safety)). `CDB_WRITE_NOSYNC` gives that up until a `cdb_sync`:
+  an interruption can then lose commits or damage the file.
 - **Close every iterator before its store:** an iterator borrows the `cdb_db`, a blocking one holds its lock, and
   closing the store does not look for them.
 - **One thread at a time** on a `cdb_db`; any number of handles, in one process or several, share a file through the

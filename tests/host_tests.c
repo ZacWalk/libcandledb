@@ -64,11 +64,11 @@ static void host_flushes_only_when_asked(dd_test* t)
 		cdb_fixture_close(t, &f);
 		return;
 	}
-	/* A durable commit: the data pages' barrier, then the meta page's. */
+	/* A durable commit: the undo journal's barrier, the data pages', then the meta page's. */
 	DD_EXPECT_OK(t, cdb_test_put_text(b, 1, 1, 0, "a"));
 	flushes = f.fs.flushes;
 	DD_EXPECT_OK(t, cdb_write(f.db, b, 0, NULL));
-	DD_EXPECT_EQ_U64(t, flushes + 2, f.fs.flushes);
+	DD_EXPECT_EQ_U64(t, flushes + 3, f.fs.flushes);
 	/* An unsynced commit asks for neither barrier. */
 	cdb_batch_clear(b);
 	DD_EXPECT_OK(t, cdb_test_put_text(b, 1, 2, 0, "b"));

@@ -24,6 +24,10 @@ void cdb_mem_fs_free(cdb_mem_fs* fs)
 		{
 			dd_free(fs->alloc, f->bytes, f->cap);
 		}
+		if (f->durable != NULL)
+		{
+			dd_free(fs->alloc, f->durable, f->durable_cap);
+		}
 		memset(f, 0, sizeof *f);
 	}
 }
@@ -39,6 +43,15 @@ void cdb_mem_fs_fault(cdb_mem_fs* fs, cdb_mem_op op, uint64_t nth)
 /* Whether this call of op is the one to fail. */
 static bool fault_fires(cdb_mem_fs* fs, cdb_mem_op op)
 {
+	if (fs->kill_at != 0 && !fs->killed && (op == CDB_MEM_WRITE || op == CDB_MEM_FLUSH))
+	{
+		fs->kill_calls += 1;
+		fs->killed = fs->kill_calls == fs->kill_at;
+	}
+	if (fs->killed)
+	{
+		return true;
+	}
 	if (fs->fault != op)
 	{
 		return false;
@@ -182,8 +195,11 @@ static dd_status mem_write_at(void* ctx, uint64_t offset, dd_view_u8 data)
 	cdb_mem_file* f = handle_file(h);
 	size_t end;
 	dd_status s;
+	bool dead = h->fs->killed;
+	bool fails = fault_fires(h->fs, CDB_MEM_WRITE);
 	h->fs->writes += 1;
-	if (fault_fires(h->fs, CDB_MEM_WRITE))
+	/* The write a process dies in may have reached the storage, whole or in part: the crash decides. */
+	if (fails && (dead || !(h->fs->killed || h->fs->fault_landed)))
 	{
 		return DD_IO;
 	}
@@ -204,7 +220,7 @@ static dd_status mem_write_at(void* ctx, uint64_t offset, dd_view_u8 data)
 	{
 		f->len = end;
 	}
-	return DD_OK;
+	return fails ? DD_IO : DD_OK;
 }
 
 static dd_status mem_resize(void* ctx, uint64_t size)
@@ -233,11 +249,128 @@ static dd_status mem_resize(void* ctx, uint64_t size)
 	return DD_OK;
 }
 
+/* Records the file as flushed. */
+static dd_status file_settle(cdb_mem_fs* fs, cdb_mem_file* f)
+{
+	if (f->durable_cap < f->cap)
+	{
+		uint8_t* p = (uint8_t*)dd_alloc(fs->alloc, f->cap);
+		if (p == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		if (f->durable != NULL)
+		{
+			dd_free(fs->alloc, f->durable, f->durable_cap);
+		}
+		f->durable = p;
+		f->durable_cap = f->cap;
+	}
+	/* Zeroed past the length: the crash reads both sides to the longer. */
+	if (f->bytes != NULL && f->durable != NULL)
+	{
+		memcpy(f->durable, f->bytes, f->len);
+		memset(f->durable + f->len, 0, f->durable_cap - f->len);
+	}
+	f->durable_len = f->len;
+	return DD_OK;
+}
+
 static dd_status mem_flush(void* ctx)
 {
 	cdb_mem_handle* h = (cdb_mem_handle*)ctx;
 	h->fs->flushes += 1;
-	return fault_fires(h->fs, CDB_MEM_FLUSH) ? DD_IO : DD_OK;
+	if (fault_fires(h->fs, CDB_MEM_FLUSH))
+	{
+		return DD_IO;
+	}
+	return h->fs->tracked ? file_settle(h->fs, handle_file(h)) : DD_OK;
+}
+
+void cdb_mem_fs_track(cdb_mem_fs* fs)
+{
+	size_t i;
+	fs->tracked = true;
+	for (i = 0; i < CDB_MEM_FILES; ++i)
+	{
+		if (fs->files[i].used)
+		{
+			(void)file_settle(fs, &fs->files[i]);
+		}
+	}
+}
+
+void cdb_mem_fs_kill(cdb_mem_fs* fs, uint64_t nth)
+{
+	fs->kill_at = nth;
+	fs->kill_calls = 0;
+	fs->killed = false;
+}
+
+/* xorshift64*: the crash's choices, the same for a seed everywhere. */
+static uint64_t next_random(uint64_t* state)
+{
+	uint64_t x = *state;
+	x ^= x >> 12;
+	x ^= x << 25;
+	x ^= x >> 27;
+	*state = x;
+	return (x * UINT64_C(0x2545F4914F6CDD1D)) >> 32;
+}
+
+static void file_crash(cdb_mem_file* f, uint64_t seed)
+{
+	enum
+	{
+		SECTOR = 4096
+	};
+	uint64_t state = seed * UINT64_C(0x9E3779B97F4A7C15) + 1;
+	size_t longest = f->len;
+	size_t at;
+	for (at = 0; at < longest; at += CDB_PAGE_SIZE)
+	{
+		uint64_t fate = seed < 2 ? seed : next_random(&state) % 3; /* kept, lost, or torn */
+		size_t sector;
+		for (sector = at; sector < at + CDB_PAGE_SIZE && sector < longest; sector += SECTOR)
+		{
+			size_t n = longest - sector < SECTOR ? longest - sector : SECTOR;
+			if (fate == 0 || (fate == 2 && (next_random(&state) & 1) == 0))
+			{
+				continue;
+			}
+			if (sector + n <= f->durable_cap)
+			{
+				memcpy(f->bytes + sector, f->durable + sector, n);
+			}
+			else
+			{
+				memset(f->bytes + sector, 0, n);
+			}
+		}
+	}
+	/* The growth, all of it or some: what was not kept is gone. */
+	if (seed != 0 && f->durable_len < f->len)
+	{
+		size_t grown = (f->len - f->durable_len) / SECTOR;
+		size_t kept = seed == 1 ? 0 : (size_t)(next_random(&state) % (2 * (uint64_t)grown + 1));
+		size_t len = kept >= grown ? f->len : f->durable_len + kept * SECTOR;
+		memset(f->bytes + len, 0, f->len - len);
+		f->len = len;
+	}
+}
+
+void cdb_mem_fs_crash(cdb_mem_fs* fs, uint64_t seed)
+{
+	size_t i;
+	for (i = 0; i < CDB_MEM_FILES; ++i)
+	{
+		if (fs->files[i].used && fs->files[i].bytes != NULL)
+		{
+			file_crash(&fs->files[i], seed);
+		}
+	}
+	cdb_mem_fs_kill(fs, 0);
+	cdb_mem_fs_track(fs);
 }
 
 static dd_status mem_open(void* ctx, dd_string path, cdb_open_mode mode, cdb_file* out, dd_error* error)
@@ -315,6 +448,10 @@ static void mem_close(void* ctx, cdb_file* file)
 		if (f->bytes != NULL)
 		{
 			dd_free(fs->alloc, f->bytes, f->cap);
+		}
+		if (f->durable != NULL)
+		{
+			dd_free(fs->alloc, f->durable, f->durable_cap);
 		}
 		memset(f, 0, sizeof *f);
 	}

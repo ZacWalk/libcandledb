@@ -60,6 +60,40 @@ enum
 	SYMDIR_TOTAL_SLOTS = CDB_SYMDIR_PAGES * SYMDIR_SLOTS_PER_PAGE
 };
 
+/* The undo journal: the pages a commit is about to change in place, as the last commit left them. It lies past the
+   extent, outside the format: the images, then the directory pages that list them, the last of them the file's last
+   page, where the next open looks. It undoes one commit, the one on top of the meta it names. */
+static const uint64_t UNDO_MAGIC = UINT64_C(0x5350494B45554E01); /* "SPIKEUN", 1 */
+
+typedef struct undo_entry
+{
+	uint32_t page_id;
+	uint32_t check; /* undo_check of the image: a page's own checksum may be stale in one the free list holds */
+} undo_entry;
+
+enum
+{
+	UNDO_HEAD = 32,
+	UNDO_ENTRIES = (PAGE_BODY - UNDO_HEAD) / 8
+};
+
+typedef struct undo_page
+{
+	uint64_t magic;
+	uint64_t txn_id; /* the meta to return to, and its checksum */
+	uint32_t meta_crc;
+	uint32_t count; /* the images, over every directory page */
+	uint32_t index; /* this directory page's place, from 0 */
+	uint32_t pad;
+	undo_entry entries[UNDO_ENTRIES]; /* ascending by page */
+	uint32_t pad2;
+	uint32_t crc32;
+} undo_page;
+
+_Static_assert(sizeof(undo_page) == CDB_PAGE_SIZE, "an undo directory page is a page");
+_Static_assert(offsetof(undo_page, entries) == UNDO_HEAD, "an undo directory's entries follow its head");
+_Static_assert(offsetof(undo_page, crc32) == PAGE_CRC_OFF, "an undo directory's checksum is the page's");
+
 /* A dropped symbol leaves a tombstone: clearing its slot would cut the probe chain of any symbol that collided with
    it. */
 static const uint32_t SYMDIR_TOMBSTONE = UINT32_C(0xFFFFFFFF);
@@ -284,6 +318,12 @@ static uint32_t node_level(const uint8_t* node)
 	return level < CDB_MAX_LEVEL ? level : CDB_MAX_LEVEL;
 }
 
+/* Whether the node's stored height is one a node can have: 1 to CDB_MAX_LEVEL. */
+static bool node_level_valid(const uint8_t* node)
+{
+	return node[NODE_LEVEL] >= 1 && node[NODE_LEVEL] <= CDB_MAX_LEVEL;
+}
+
 static uint64_t node_forward(const uint8_t* node, uint32_t level)
 {
 	CDB_CHECK(level < CDB_MAX_LEVEL);
@@ -342,7 +382,13 @@ struct cdb_db
 	uint32_t* ht;     /* page id to slot, open addressing, ht_mask + 1 entries */
 	uint32_t ht_mask;
 	uint64_t* flush_keys; /* cache_capacity of (page << 32) | slot, sorted for a flush */
-	uint8_t* scratch;     /* a page: compaction, formatting, the blank check, backup */
+	uint8_t* scratch;     /* a page: compaction, formatting, the blank check, backup, the journal's images */
+	undo_page* undo;      /* the undo directory page undo_index, or one being written */
+	uint32_t undo_index;  /* CDB_INVALID_PAGE: none */
+	uint32_t undo_count;  /* the pages an interrupted commit left to undo; 0 when there is none */
+	uint32_t undo_end;    /* the page after the pending journal's last */
+	uint32_t undo_crc;    /* its last directory page's checksum */
+	uint64_t unsettled;   /* the commit whose meta may not be durable, or 0 */
 	uint32_t clock_hand;
 	uint32_t active_meta; /* 0 or 1 */
 	uint64_t cache_hits;
@@ -419,8 +465,8 @@ static uint32_t host_os_error(const cdb_db* db)
 
 /* ---- I/O through the host ----------------------------------------------------------------------------------- */
 
-/* Only the interrupted-format check may zero-pad a short read. */
-static dd_status io_read(cdb_db* db, uint32_t page_id, uint8_t* buf, bool allow_short)
+/* The page as the file has it. Only the interrupted-format check may zero-pad a short read. */
+static dd_status io_read_raw(cdb_db* db, uint32_t page_id, uint8_t* buf, bool allow_short)
 {
 	uint64_t offset = (uint64_t)page_id * CDB_PAGE_SIZE;
 	size_t got = 0;
@@ -439,6 +485,34 @@ static dd_status io_read(cdb_db* db, uint32_t page_id, uint8_t* buf, bool allow_
 		memset(buf + got, 0, CDB_PAGE_SIZE - got);
 	}
 	return DD_OK;
+}
+
+static dd_status undo_lookup(cdb_db* db, uint32_t page_id, const undo_entry** entry, uint32_t* image);
+static uint32_t undo_check(const cdb_db* db, const uint8_t* image);
+
+/* The page as the last commit left it: from the undo journal while an interrupted commit waits to be undone. */
+static dd_status io_read(cdb_db* db, uint32_t page_id, uint8_t* buf, bool allow_short)
+{
+	if (db->undo_count != 0 && page_id >= (uint32_t)CDB_SYMDIR_START)
+	{
+		const undo_entry* entry = NULL;
+		uint32_t image = 0;
+		dd_status s = undo_lookup(db, page_id, &entry, &image);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		if (entry != NULL)
+		{
+			s = io_read_raw(db, image, buf, false);
+			if (s == DD_OK && undo_check(db, buf) != entry->check)
+			{
+				s = note(db, DD_MALFORMED, page_id, 0, "the undo journal's copy of this page is damaged");
+			}
+			return s;
+		}
+	}
+	return io_read_raw(db, page_id, buf, allow_short);
 }
 
 static dd_status io_write(cdb_db* db, uint32_t page_id, const uint8_t* buf)
@@ -514,11 +588,15 @@ static void file_unlock(cdb_db* db)
 
 /* ---- Checksums and the meta pages --------------------------------------------------------------------------- */
 
-/* A page's checksum: with the processor's instruction where the store found one as it opened, or the table. */
+/* A checksum: with the processor's instruction where the store found one as it opened, or the table. */
+static uint32_t bytes_crc(const cdb_db* db, dd_view_u8 bytes)
+{
+	return db->crc_hw ? cdb_crc32c_hw(bytes) : cdb_crc32c_soft(bytes);
+}
+
 static uint32_t page_crc(const cdb_db* db, const uint8_t* bytes)
 {
-	dd_view_u8 body = dd_view_u8_make(bytes, PAGE_CRC_OFF);
-	return db->crc_hw ? cdb_crc32c_hw(body) : cdb_crc32c_soft(body);
+	return bytes_crc(db, dd_view_u8_make(bytes, PAGE_CRC_OFF));
 }
 
 static bool meta_valid(const cdb_db* db, const meta_page* m)
@@ -567,7 +645,7 @@ static dd_status meta_check_extent(cdb_db* db, uint32_t active, uint64_t size)
 /* Reads both meta pages and takes the newer valid one. When another handle has committed since, the clean, unpinned
    cache slots are dropped: another process may have rewritten what they hold. Dirty and pinned slots stay: only the
    writer, holding the exclusive lock, has them. */
-static dd_status db_refresh_meta(cdb_db* db)
+static dd_status meta_reload(cdb_db* db)
 {
 	uint32_t active = 0;
 	uint32_t i;
@@ -615,6 +693,318 @@ static dd_status db_refresh_meta(cdb_db* db)
 static meta_page* meta_active(cdb_db* db)
 {
 	return &db->meta[db->active_meta];
+}
+
+/* ---- The undo journal --------------------------------------------------------------------------------------- */
+
+/* Tells one image from another, all 64 KB of it. A checksum over the whole page would not: a page ends with its own, and
+   a CRC run over data and then its CRC comes to the same value for every sound page, so an older journal's image in the
+   same place would pass. */
+static uint32_t undo_check(const cdb_db* db, const uint8_t* image)
+{
+	uint32_t own = get_u32(image + PAGE_CRC_OFF);
+	return page_crc(db, image) ^ (own << 1 | own >> 31);
+}
+
+static uint32_t undo_dirs(uint32_t count)
+{
+	return count / UNDO_ENTRIES + (count % UNDO_ENTRIES != 0 ? 1u : 0u);
+}
+
+/* How many entries the directory page at index lists, of count. */
+static uint32_t undo_listed(uint32_t count, uint32_t index)
+{
+	return min_u32(count - index * UNDO_ENTRIES, UNDO_ENTRIES);
+}
+
+/* Whether a directory page's head is one of a journal of count images that undoes a commit on the active meta. */
+static bool undo_head_valid(cdb_db* db, const undo_page* u, uint32_t count, uint32_t index)
+{
+	const meta_page* m = meta_active(db);
+	return u->magic == UNDO_MAGIC && u->txn_id == m->txn_id && u->meta_crc == m->crc32 && u->count == count &&
+	       u->index == index;
+}
+
+/* Reads the directory page at index of the journal of count images ending at end; *valid is false, with nothing
+   recorded, when what is there is not one. */
+static dd_status undo_load(cdb_db* db, uint32_t end, uint32_t count, uint32_t index, bool* valid)
+{
+	dd_status s;
+	*valid = true;
+	if (db->undo_index == index)
+	{
+		return DD_OK;
+	}
+	db->undo_index = CDB_INVALID_PAGE;
+	s = io_read_raw(db, end - undo_dirs(count) + index, (uint8_t*)db->undo, false);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	*valid = undo_head_valid(db, db->undo, count, index) && db->undo->crc32 == page_crc(db, (const uint8_t*)db->undo);
+	if (*valid)
+	{
+		db->undo_index = index;
+	}
+	return DD_OK;
+}
+
+/* The pending journal's entry for page_id and the page its image is at; *entry is null when it has none. */
+static dd_status undo_lookup(cdb_db* db, uint32_t page_id, const undo_entry** entry, uint32_t* image)
+{
+	uint32_t count = db->undo_count;
+	uint32_t dirs = undo_dirs(count);
+	uint32_t d;
+	*entry = NULL;
+	for (d = 0; d < dirs; ++d)
+	{
+		bool valid;
+		uint32_t lo = 0;
+		uint32_t hi = undo_listed(count, d);
+		dd_status s = undo_load(db, db->undo_end, count, d, &valid);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		if (!valid)
+		{
+			return note(db, DD_MALFORMED, page_id, 0, "the undo journal is damaged");
+		}
+		while (lo < hi)
+		{
+			uint32_t mid = lo + (hi - lo) / 2;
+			if (db->undo->entries[mid].page_id < page_id)
+			{
+				lo = mid + 1;
+			}
+			else
+			{
+				hi = mid;
+			}
+		}
+		if (lo < undo_listed(count, d))
+		{
+			if (db->undo->entries[lo].page_id == page_id)
+			{
+				*entry = &db->undo->entries[lo];
+				*image = db->undo_end - dirs - count + d * UNDO_ENTRIES + lo;
+			}
+			return DD_OK;
+		}
+	}
+	return DD_OK;
+}
+
+/* Whether every image of the journal is there, for a page the active meta can reach. */
+static dd_status undo_whole(cdb_db* db, uint32_t end, uint32_t count, bool* whole)
+{
+	uint64_t total = meta_active(db)->total_pages;
+	uint32_t dirs = undo_dirs(count);
+	uint32_t last = CDB_SYMDIR_START - 1;
+	uint32_t image = end - dirs - count;
+	uint32_t d;
+	for (d = 0; d < dirs; ++d)
+	{
+		uint32_t listed = undo_listed(count, d);
+		uint32_t i;
+		dd_status s = undo_load(db, end, count, d, whole);
+		if (s != DD_OK || !*whole)
+		{
+			return s;
+		}
+		for (i = 0; i < listed; ++i)
+		{
+			undo_entry e = db->undo->entries[i];
+			*whole = e.page_id > last && e.page_id < total;
+			if (!*whole)
+			{
+				return DD_OK;
+			}
+			last = e.page_id;
+			s = io_read_raw(db, image, db->scratch, false);
+			if (s != DD_OK)
+			{
+				return s;
+			}
+			*whole = undo_check(db, db->scratch) == e.check;
+			if (!*whole)
+			{
+				return DD_OK;
+			}
+			image += 1;
+		}
+	}
+	return DD_OK;
+}
+
+/* Looks for the journal of a commit that stopped between changing pages in place and publishing its meta. A journal
+   that is not whole is ignored: a commit changes no page before its journal is flushed. */
+static dd_status undo_find(cdb_db* db)
+{
+	uint64_t size = db->file.reader.size(db->file.reader.ctx);
+	uint64_t pages = size / CDB_PAGE_SIZE;
+	uint64_t total = meta_active(db)->total_pages;
+	uint32_t was = db->undo_count;
+	uint64_t head[UNDO_HEAD / 8];
+	uint32_t count;
+	uint32_t end;
+	size_t got = 0;
+	bool valid = false;
+	dd_status s;
+	db->undo_count = 0;
+	if (size == UINT64_MAX)
+	{
+		return note(db, DD_IO, CDB_INVALID_PAGE, host_os_error(db), "the file size could not be read");
+	}
+	if (size % CDB_PAGE_SIZE != 0 || pages <= total || pages > CDB_INVALID_PAGE)
+	{
+		return DD_OK;
+	}
+	end = (uint32_t)pages;
+	s = db->file.reader.read_at(db->file.reader.ctx, (uint64_t)(end - 1) * CDB_PAGE_SIZE,
+	                            dd_slice_u8_make((uint8_t*)head, sizeof head), &got);
+	if (s != DD_OK)
+	{
+		return note(db, s, end - 1, host_os_error(db), "the undo journal could not be read");
+	}
+	if (got != sizeof head || head[0] != UNDO_MAGIC || head[1] != meta_active(db)->txn_id)
+	{
+		return DD_OK;
+	}
+	count = (uint32_t)(head[2] >> 32);
+	if (count == 0 || (uint64_t)count + undo_dirs(count) > pages - total)
+	{
+		return DD_OK;
+	}
+	db->undo_index = CDB_INVALID_PAGE;
+	s = undo_load(db, end, count, undo_dirs(count) - 1, &valid);
+	if (s != DD_OK || !valid)
+	{
+		return s;
+	}
+	if (was != count || db->undo_end != end || db->undo_crc != db->undo->crc32)
+	{
+		uint32_t crc = db->undo->crc32;
+		s = undo_whole(db, end, count, &valid);
+		if (s != DD_OK || !valid)
+		{
+			return s;
+		}
+		db->undo_end = end;
+		db->undo_crc = crc;
+	}
+	db->undo_count = count;
+	return DD_OK;
+}
+
+/* Puts back the pages the interrupted commit changed, then retires its journal. The caller holds the exclusive lock.
+   The journal is flushed first: the pages must not change before it is durable, and a failed commit may not have
+   got that far. Interrupted, it is done again. */
+static dd_status undo_apply(cdb_db* db)
+{
+	uint32_t count = db->undo_count;
+	uint32_t dirs = undo_dirs(count);
+	uint32_t d;
+	dd_status s = io_fsync(db);
+	for (d = 0; d < dirs && s == DD_OK; ++d)
+	{
+		uint32_t i;
+		bool valid;
+		s = undo_load(db, db->undo_end, count, d, &valid);
+		if (s == DD_OK && !valid)
+		{
+			s = note(db, DD_MALFORMED, CDB_INVALID_PAGE, 0, "the undo journal is damaged");
+		}
+		for (i = 0; s == DD_OK && i < undo_listed(count, d); ++i)
+		{
+			uint32_t page_id = db->undo->entries[i].page_id;
+			s = io_read(db, page_id, db->scratch, false);
+			if (s == DD_OK)
+			{
+				s = io_write(db, page_id, db->scratch);
+			}
+		}
+	}
+	if (s == DD_OK)
+	{
+		s = io_fsync(db);
+	}
+	if (s == DD_OK)
+	{
+		memset(db->scratch, 0, CDB_PAGE_SIZE);
+		s = io_write(db, db->undo_end - 1, db->scratch);
+	}
+	if (s == DD_OK)
+	{
+		db->undo_count = 0;
+	}
+	return s;
+}
+
+/* Writes the journal of the first count pages in flush_keys, as the file has them, to end at the file's last page. */
+static dd_status undo_write(cdb_db* db, uint32_t count)
+{
+	const meta_page* base = &db->meta_read[db->active_meta];
+	uint64_t size = db->file.reader.size(db->file.reader.ctx);
+	uint64_t pages = size / CDB_PAGE_SIZE + (size % CDB_PAGE_SIZE != 0 ? 1u : 0u);
+	uint32_t dirs = undo_dirs(count);
+	uint64_t end = meta_active(db)->total_pages + count + dirs;
+	uint32_t image;
+	uint32_t d;
+	if (size == UINT64_MAX)
+	{
+		return note(db, DD_IO, CDB_INVALID_PAGE, host_os_error(db), "the file size could not be read");
+	}
+	end = end > pages ? end : pages;
+	if (end > CDB_INVALID_PAGE)
+	{
+		return note(db, DD_LIMIT, CDB_INVALID_PAGE, 0, "the file has no room for the undo journal");
+	}
+	image = (uint32_t)end - dirs - count;
+	db->undo_index = CDB_INVALID_PAGE;
+	for (d = 0; d < dirs; ++d)
+	{
+		undo_page* u = db->undo;
+		uint32_t listed = undo_listed(count, d);
+		uint32_t i;
+		dd_status s;
+		memset(u, 0, sizeof *u);
+		u->magic = UNDO_MAGIC;
+		u->txn_id = base->txn_id;
+		u->meta_crc = base->crc32;
+		u->count = count;
+		u->index = d;
+		for (i = 0; i < listed; ++i)
+		{
+			uint32_t page_id = (uint32_t)(db->flush_keys[d * UNDO_ENTRIES + i] >> 32);
+			s = io_read_raw(db, page_id, db->scratch, false);
+			if (s == DD_OK)
+			{
+				s = io_write(db, image, db->scratch);
+			}
+			if (s != DD_OK)
+			{
+				return s;
+			}
+			u->entries[i].page_id = page_id;
+			u->entries[i].check = undo_check(db, db->scratch);
+			image += 1;
+		}
+		u->crc32 = page_crc(db, (const uint8_t*)u);
+		s = io_write(db, (uint32_t)end - dirs + d, (const uint8_t*)u);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+	}
+	return DD_OK;
+}
+
+/* What every call begins with, once it has the lock: the newest meta, and whether a commit on it was interrupted. */
+static dd_status db_refresh_meta(cdb_db* db)
+{
+	dd_status s = meta_reload(db);
+	return s == DD_OK ? undo_find(db) : s;
 }
 
 /* Counts one more step along a chain of page links, at page: false, with DD_MALFORMED recorded, once the walk has
@@ -884,12 +1274,12 @@ static void page_dirty(cdb_db* db, uint32_t page_id)
 	db->slots[db->ht[i]].dirty = true;
 }
 
-/* Writes every dirty page, in page order so the storage sees sequential writes it can coalesce. */
-static dd_status cache_flush_all(cdb_db* db)
+/* Lists the dirty pages in flush_keys, in page order so the storage sees sequential writes it can coalesce: how many.
+ */
+static uint32_t cache_dirty(cdb_db* db)
 {
 	uint32_t count = 0;
 	uint32_t i;
-	dd_status s = DD_OK;
 	for (i = 0; i < db->cache_capacity; ++i)
 	{
 		const cache_slot* slot = &db->slots[i];
@@ -910,23 +1300,24 @@ static dd_status cache_flush_all(cdb_db* db)
 		}
 		db->flush_keys[j] = key;
 	}
-	for (i = 0; i < count; ++i)
+	return count;
+}
+
+/* Writes the pages flush_keys lists from from up to to. */
+static dd_status cache_flush(cdb_db* db, uint32_t from, uint32_t to)
+{
+	uint32_t i;
+	for (i = from; i < to; ++i)
 	{
 		cache_slot* slot = &db->slots[(uint32_t)(db->flush_keys[i] & UINT64_C(0xFFFFFFFF))];
-		s = page_write_checked(db, slot->page_id, slot->bytes);
+		dd_status s = page_write_checked(db, slot->page_id, slot->bytes);
 		if (s != DD_OK)
 		{
 			return s;
 		}
 		slot->dirty = false;
-		slot->fresh = false; /* committed: the page is permanent now */
 	}
-	/* Spilled pages are clean already, and permanent now too. */
-	for (i = 0; i < db->cache_capacity; ++i)
-	{
-		db->slots[i].fresh = false;
-	}
-	return s;
+	return DD_OK;
 }
 
 /* Discard speculative pages, or drop the whole cache after an incomplete commit that may have changed the file. */
@@ -1093,7 +1484,8 @@ static dd_status meta_write(cdb_db* db, uint32_t which)
 }
 
 /* The meta read under the exclusive lock is the rollback image. Once the commit started, reread the file, which
-   may now have a different valid meta, without replacing the original failure in the diagnostics. */
+   may now have a different valid meta, and undo what was written if it has not, without replacing the original failure
+   in the diagnostics. An undo that fails too is left to the next write; reads go through the journal until then. */
 static void txn_discard(cdb_db* db, bool commit_started)
 {
 	cache_discard(db, commit_started);
@@ -1103,29 +1495,71 @@ static void txn_discard(cdb_db* db, bool commit_started)
 	{
 		cdb_diagnostic failure = db->last;
 		uint64_t gen = db->err_gen;
-		(void)db_refresh_meta(db);
+		if (db_refresh_meta(db) == DD_OK && db->undo_count != 0)
+		{
+			(void)undo_apply(db);
+		}
 		db->last = failure;
 		db->err_gen = gen;
 	}
 }
 
-/* Writes the dirty pages, then the inactive meta with the next transaction id, with optional barriers.
-   On failure the cache is discarded, but writes that reached the file are not undone. */
-static dd_status txn_commit(cdb_db* db, bool sync)
+/* Writes the dirty pages. A synchronous commit first makes the new pages, which nothing reaches yet, and the journal
+   of the existing ones durable, so from its first change in place to its meta the file can be returned to the last
+   commit. */
+static dd_status txn_flush(cdb_db* db, bool sync)
 {
-	uint32_t next = 1u - db->active_meta;
+	uint64_t base = db->meta_read[db->active_meta].total_pages;
+	uint32_t count = cache_dirty(db);
+	uint32_t existing = 0;
+	uint32_t i;
 	dd_status s;
-	CDB_CHECK(db->in_txn);
-	s = cache_flush_all(db);
+	while (existing < count && (db->flush_keys[existing] >> 32) < base)
+	{
+		existing += 1;
+	}
+	s = cache_flush(db, existing, count);
+	if (s == DD_OK && sync && existing != 0)
+	{
+		s = undo_write(db, existing);
+		if (s == DD_OK)
+		{
+			s = io_fsync(db);
+		}
+	}
+	if (s == DD_OK)
+	{
+		s = cache_flush(db, 0, existing);
+	}
 	if (s == DD_OK && sync)
 	{
 		s = io_fsync(db);
 	}
 	if (s == DD_OK)
 	{
+		/* Permanent now, those spilled early included. */
+		for (i = 0; i < db->cache_capacity; ++i)
+		{
+			db->slots[i].fresh = false;
+		}
+	}
+	return s;
+}
+
+/* Writes the dirty pages, then the inactive meta with the next transaction id: with it the commit is made. */
+static dd_status txn_commit(cdb_db* db, bool sync)
+{
+	uint32_t next = 1u - db->active_meta;
+	bool published = false;
+	dd_status s;
+	CDB_CHECK(db->in_txn);
+	s = txn_flush(db, sync);
+	if (s == DD_OK)
+	{
 		db->meta[next] = db->meta[db->active_meta];
 		db->meta[next].txn_id += 1;
 		db->meta[next].reader_epoch += 1;
+		published = sync;
 		s = meta_write(db, next);
 	}
 	if (s == DD_OK && sync)
@@ -1134,6 +1568,11 @@ static dd_status txn_commit(cdb_db* db, bool sync)
 	}
 	if (s != DD_OK)
 	{
+		if (published)
+		{
+			/* The write or its flush failed, but the meta may be in the file all the same. */
+			db->unsettled = db->meta[next].txn_id;
+		}
 		txn_discard(db, true);
 		return s;
 	}
@@ -1177,8 +1616,32 @@ static dd_status write_nothing(cdb_db* db, dd_status status)
 	return status;
 }
 
-/* Begins a public call that writes: refuses a read-only handle, takes the exclusive lock, refreshes the meta and
-   begins a transaction; on failure nothing is held. */
+/* Makes the file ready to be changed, under the exclusive lock. A commit whose meta failed to be written or flushed may
+   still be lost, and then its journal is what undoes it: the meta is written again and flushed before a write can
+   reuse that space. */
+static dd_status write_recover(cdb_db* db)
+{
+	if (db->unsettled != 0)
+	{
+		if (meta_active(db)->txn_id == db->unsettled)
+		{
+			dd_status s = meta_write(db, db->active_meta);
+			if (s == DD_OK)
+			{
+				s = io_fsync(db);
+			}
+			if (s != DD_OK)
+			{
+				return s;
+			}
+		}
+		db->unsettled = 0;
+	}
+	return db->undo_count != 0 ? undo_apply(db) : DD_OK;
+}
+
+/* Begins a public call that writes: refuses a read-only handle, takes the exclusive lock, refreshes the meta, undoes
+   an interrupted commit and begins a transaction; on failure nothing is held. */
 static dd_status write_begin(cdb_db* db)
 {
 	dd_status s;
@@ -1192,6 +1655,10 @@ static dd_status write_begin(cdb_db* db)
 		return s;
 	}
 	s = db_refresh_meta(db);
+	if (s == DD_OK)
+	{
+		s = write_recover(db);
+	}
 	if (s == DD_OK)
 	{
 		s = txn_begin(db);
@@ -2151,13 +2618,19 @@ static dd_status root_count_insert(cdb_db* db, uint32_t root_pg, uint64_t time)
 	return DD_OK;
 }
 
-static dd_status leaf_rekey(cdb_db* db, uint64_t ref, uint64_t time, uint32_t seq)
+/* Moves leaf_pg's index node, ref, to the leaf's new first key; DD_MALFORMED when the node is another leaf's. */
+static dd_status leaf_rekey(cdb_db* db, uint32_t leaf_pg, uint64_t ref, uint64_t time, uint32_t seq)
 {
 	uint32_t np = 0;
 	uint8_t* nn = node_load(db, ref, &np);
 	if (nn == NULL)
 	{
 		return pin_failure(db);
+	}
+	if (node_leaf(nn) != leaf_pg)
+	{
+		page_unpin(db, np);
+		return note(db, DD_MALFORMED, leaf_pg, 0, "a leaf's index node belongs to another leaf");
 	}
 	node_set_key(nn, time, seq);
 	page_dirty(db, np);
@@ -2296,7 +2769,7 @@ static dd_status leaf_repack_put(cdb_db* db, uint32_t root_pg, uint32_t leaf_pg,
 		{
 			return s;
 		}
-		s = pg == leaf_pg ? leaf_rekey(db, old.skiplist_node_ref, first, first_seq)
+		s = pg == leaf_pg ? leaf_rekey(db, leaf_pg, old.skiplist_node_ref, first, first_seq)
 		                  : leaf_link_after(db, root_pg, pg, prev, old.next_leaf, first, first_seq);
 		if (s != DD_OK || put.next == put.count)
 		{
@@ -2503,7 +2976,7 @@ static dd_status symbol_insert(cdb_db* db, uint32_t root_pg, uint64_t time, uint
 		page_unpin(db, leaf_pg);
 		if (before_first)
 		{
-			s = leaf_rekey(db, ref, time, seq);
+			s = leaf_rekey(db, leaf_pg, ref, time, seq);
 			if (s != DD_OK)
 			{
 				return s;
@@ -2538,8 +3011,10 @@ static void root_recompute_level(root_page* root)
 	root->current_max_level = level;
 }
 
-/* Unlinks a node from every level of its skip list. Node slots are never reused, so the slot stays behind. */
-static dd_status skiplist_unlink(cdb_db* db, uint32_t root_pg, uint64_t ref, uint64_t first_time, uint32_t first_seq)
+/* Unlinks leaf_pg's node, ref, from every level of its skip list. Node slots are never reused, so the slot stays
+   behind. Every link is checked before any changes: a node that is not the leaf's, a height no node has, or a level
+   that does not lead to the node is DD_MALFORMED, and the index is left as it was. */
+static dd_status skiplist_unlink(cdb_db* db, uint32_t root_pg, uint32_t leaf_pg, uint64_t ref)
 {
 	uint64_t fwd[CDB_MAX_LEVEL];
 	uint32_t level;
@@ -2548,47 +3023,88 @@ static dd_status skiplist_unlink(cdb_db* db, uint32_t root_pg, uint64_t ref, uin
 	uint8_t* rb;
 	root_page* root;
 	descent d;
+	uint64_t first_time;
+	uint32_t first_seq;
 	uint32_t i;
 	dd_status s;
-	if (ref == NODE_REF_NIL)
-	{
-		return DD_OK;
-	}
-	s = descend_ex(db, root_pg, first_time, first_seq, true, &d);
-	if (s != DD_OK)
-	{
-		return s;
-	}
 	nn = node_load(db, ref, &np);
 	if (nn == NULL)
 	{
 		return pin_failure(db);
 	}
+	if (node_leaf(nn) != leaf_pg)
+	{
+		page_unpin(db, np);
+		return note(db, DD_MALFORMED, leaf_pg, 0, "a leaf's index node belongs to another leaf");
+	}
+	if (!node_level_valid(nn))
+	{
+		page_unpin(db, np);
+		return note(db, DD_MALFORMED, node_ref_page(ref), 0, "an index node has a height no node can have");
+	}
 	level = node_level(nn);
+	first_time = node_first_time(nn);
+	first_seq = node_first_seq(nn);
 	for (i = 0; i < CDB_MAX_LEVEL; ++i)
 	{
 		fwd[i] = node_forward(nn, i);
 	}
-	put_u32(nn + NODE_LEAF_PAGE, CDB_INVALID_PAGE);
-	page_dirty(db, np);
 	page_unpin(db, np);
 
+	s = descend_ex(db, root_pg, first_time, first_seq, true, &d);
+	if (s != DD_OK)
+	{
+		return s;
+	}
 	rb = page_pin(db, root_pg);
 	if (rb == NULL)
 	{
 		return pin_failure(db);
 	}
 	root = (root_page*)rb;
+	for (i = 0; i < level; ++i)
+	{
+		uint64_t pred = d.pred_ref[i];
+		uint64_t link;
+		if (pred == NODE_REF_NIL)
+		{
+			link = root->head_forward[i];
+		}
+		else
+		{
+			uint32_t pp = 0;
+			const uint8_t* pn = node_load(db, pred, &pp);
+			if (pn == NULL)
+			{
+				page_unpin(db, root_pg);
+				return pin_failure(db);
+			}
+			link = node_forward(pn, i);
+			page_unpin(db, pp);
+		}
+		if (link != ref)
+		{
+			page_unpin(db, root_pg);
+			return note(db, DD_MALFORMED, node_ref_page(ref), 0, "an index node is not linked where its key puts it");
+		}
+	}
+
+	nn = node_load(db, ref, &np);
+	if (nn == NULL)
+	{
+		page_unpin(db, root_pg);
+		return pin_failure(db);
+	}
+	put_u32(nn + NODE_LEAF_PAGE, CDB_INVALID_PAGE);
+	page_dirty(db, np);
+	page_unpin(db, np);
 	page_dirty(db, root_pg);
 	for (i = 0; i < level; ++i)
 	{
 		uint64_t pred = d.pred_ref[i];
 		if (pred == NODE_REF_NIL)
 		{
-			if (root->head_forward[i] == ref)
-			{
-				root->head_forward[i] = fwd[i];
-			}
+			root->head_forward[i] = fwd[i];
 		}
 		else
 		{
@@ -2599,11 +3115,8 @@ static dd_status skiplist_unlink(cdb_db* db, uint32_t root_pg, uint64_t ref, uin
 				page_unpin(db, root_pg);
 				return pin_failure(db);
 			}
-			if (node_forward(pn, i) == ref)
-			{
-				node_set_forward(pn, i, fwd[i]);
-				page_dirty(db, pp);
-			}
+			node_set_forward(pn, i, fwd[i]);
+			page_dirty(db, pp);
 			page_unpin(db, pp);
 		}
 	}
@@ -2630,24 +3143,45 @@ static dd_status leaf_unlink(cdb_db* db, uint32_t root_pg, uint32_t leaf_pg)
 	next = ((const leaf_header*)lb)->next_leaf;
 	ref = ((const leaf_header*)lb)->skiplist_node_ref;
 	page_unpin(db, leaf_pg);
-	if (ref != NODE_REF_NIL)
+	/* The neighbours must name this leaf back, or the splice below would cut the chain somewhere else. */
+	if (prev != CDB_INVALID_PAGE)
 	{
-		uint32_t np = 0;
-		uint8_t* nn = node_load(db, ref, &np);
-		uint64_t ft;
-		uint32_t fs;
-		if (nn == NULL)
+		const uint8_t* pb = page_pin(db, prev);
+		bool linked;
+		if (pb == NULL)
 		{
 			return pin_failure(db);
 		}
-		ft = node_first_time(nn);
-		fs = node_first_seq(nn);
-		page_unpin(db, np);
-		s = skiplist_unlink(db, root_pg, ref, ft, fs);
-		if (s != DD_OK)
+		linked = ((const leaf_header*)pb)->next_leaf == leaf_pg;
+		page_unpin(db, prev);
+		if (!linked)
 		{
-			return s;
+			return note(db, DD_MALFORMED, prev, 0, "a leaf's previous leaf does not link to it");
 		}
+	}
+	if (next != CDB_INVALID_PAGE)
+	{
+		const uint8_t* xb = page_pin(db, next);
+		bool linked;
+		if (xb == NULL)
+		{
+			return pin_failure(db);
+		}
+		linked = ((const leaf_header*)xb)->prev_leaf == leaf_pg;
+		page_unpin(db, next);
+		if (!linked)
+		{
+			return note(db, DD_MALFORMED, next, 0, "a leaf's next leaf does not link back to it");
+		}
+	}
+	if (ref == NODE_REF_NIL)
+	{
+		return note(db, DD_MALFORMED, leaf_pg, 0, "a leaf has no index node");
+	}
+	s = skiplist_unlink(db, root_pg, leaf_pg, ref);
+	if (s != DD_OK)
+	{
+		return s;
 	}
 	if (prev != CDB_INVALID_PAGE)
 	{
@@ -2774,7 +3308,7 @@ static dd_status symbol_delete(cdb_db* db, uint32_t root_pg, uint64_t time, uint
 	else if (pos == 0 && ref != NODE_REF_NIL)
 	{
 		/* The leaf's first key moved, and its index node follows it. */
-		s = leaf_rekey(db, ref, new_first_time, new_first_seq);
+		s = leaf_rekey(db, leaf_pg, ref, new_first_time, new_first_seq);
 		if (s != DD_OK)
 		{
 			return s;
@@ -2987,7 +3521,7 @@ typedef struct db_plan
 	size_t slots_off;
 	size_t ht_off;
 	size_t keys_off;
-	size_t storage_off; /* the cache's pages, then the scratch page */
+	size_t storage_off; /* the cache's pages, the scratch page, the undo directory's */
 	size_t size;
 	uint32_t pages;
 	uint32_t ht_size;
@@ -3038,7 +3572,7 @@ static bool db_layout(uint32_t pages, db_plan* out)
 		return false;
 	}
 	out->storage_off = at;
-	if (!plan_part(&at, (size_t)pages + 1, CDB_PAGE_SIZE))
+	if (!plan_part(&at, (size_t)pages + 2, CDB_PAGE_SIZE))
 	{
 		return false;
 	}
@@ -3145,7 +3679,7 @@ static dd_status db_blank(cdb_db* db, uint64_t size, bool full_directory, bool* 
 	return DD_OK;
 }
 
-/* Formats an empty file, or reads both meta pages of a database. */
+/* Formats an empty file, or reads both meta pages of a database and undoes an interrupted commit. */
 static dd_status db_load(cdb_db* db)
 {
 	uint64_t size = db->file.reader.size(db->file.reader.ctx);
@@ -3178,7 +3712,8 @@ static dd_status db_load(cdb_db* db)
 			db->meta[0] = db->meta_read[0];
 			db->meta[1] = db->meta_read[1];
 			db->active_meta = active;
-			return DD_OK;
+			s = undo_find(db);
+			return s == DD_OK && db->undo_count != 0 && !db->readonly ? undo_apply(db) : s;
 		}
 	}
 	if (!db->readonly && size <= reserved)
@@ -3241,6 +3776,8 @@ dd_status cdb_db_init(dd_slice_u8 block, const cdb_config* config, cdb_db** out,
 	db->flush_keys = (uint64_t*)(void*)(block.p + plan.keys_off);
 	db->storage = block.p + plan.storage_off;
 	db->scratch = db->storage + (size_t)plan.pages * CDB_PAGE_SIZE;
+	db->undo = (undo_page*)(void*)(db->scratch + CDB_PAGE_SIZE);
+	db->undo_index = CDB_INVALID_PAGE;
 	db->last.page = CDB_INVALID_PAGE;
 	for (i = 0; i < plan.pages; ++i)
 	{
@@ -4456,16 +4993,44 @@ static void iter_note(cdb_iter* it, uint64_t gen)
 	}
 }
 
-static void iter_position(cdb_iter* it, uint64_t time, uint32_t seq)
+/* The near end of a single-symbol walk, where it starts: (time_lo, 0) going forward, and (time_hi, UINT32_MAX) in
+   reverse. */
+static void iter_edge(const cdb_iter* it, uint64_t* time, uint32_t* seq)
 {
-	it->hops = 0;
-	cursor_seek(it->db, it->symbol, time, seq, it->time_hi, &it->cur_leaf, &it->cur_slot, NULL, NULL);
+	*time = it->reverse ? it->time_hi : it->time_lo;
+	*seq = it->reverse ? UINT32_MAX : 0;
 }
 
-static void iter_position_rev(cdb_iter* it, uint64_t time, uint32_t seq)
+/* A target lying before the walk's start, in its direction, is moved to that start, so no walk begins outside
+   [time_lo, time_hi]. A target past the far end is left as it is: positioning there finds nothing. */
+static void iter_clamp(const cdb_iter* it, uint64_t* time, uint32_t* seq)
+{
+	uint64_t edge_time;
+	uint32_t edge_seq;
+	int32_t order;
+	iter_edge(it, &edge_time, &edge_seq);
+	order = key_cmp(*time, *seq, edge_time, edge_seq);
+	if (it->reverse ? order > 0 : order < 0)
+	{
+		*time = edge_time;
+		*seq = edge_seq;
+	}
+}
+
+/* Positions a single-symbol walk at (time, seq), clamped to its start, in its direction. The caller holds the shared
+   lock. */
+static void iter_place(cdb_iter* it, uint64_t time, uint32_t seq)
 {
 	it->hops = 0;
-	cursor_seek_rev(it->db, it->symbol, time, seq, it->time_lo, &it->cur_leaf, &it->cur_slot);
+	iter_clamp(it, &time, &seq);
+	if (it->reverse)
+	{
+		cursor_seek_rev(it->db, it->symbol, time, seq, it->time_lo, &it->cur_leaf, &it->cur_slot);
+	}
+	else
+	{
+		cursor_seek(it->db, it->symbol, time, seq, it->time_hi, &it->cur_leaf, &it->cur_slot, NULL, NULL);
+	}
 }
 
 /* Appends record idx of a leaf to the chunk; false, with the cause recorded, when idx is not one of the leaf's records
@@ -4936,7 +5501,7 @@ static bool iter_refill(cdb_iter* it)
 			}
 			else
 			{
-				multi_reposition(it, it->time_lo, 0, false, 0, 0);
+				multi_reposition(it, it->anchor_time, it->anchor_seq, false, 0, 0);
 			}
 		}
 		else
@@ -4949,14 +5514,7 @@ static bool iter_refill(cdb_iter* it)
 				it->exhausted = true;
 				return false;
 			}
-			if (it->reverse)
-			{
-				iter_position_rev(it, rt, rs);
-			}
-			else
-			{
-				iter_position(it, rt, rs);
-			}
+			iter_place(it, rt, rs);
 		}
 	}
 	got = db->err_gen == gen && iter_fill_any(it);
@@ -5020,8 +5578,7 @@ static dd_status iter_start(dd_slice_u8 block, cdb_db* db, const cdb_scan* scan,
 	it->nonblocking = (scan->flags & CDB_SCAN_NONBLOCKING) != 0;
 	it->reverse = (scan->flags & CDB_SCAN_REVERSE) != 0;
 	it->multi = merge;
-	it->anchor_time = it->reverse ? scan->time_hi : scan->time_lo;
-	it->anchor_seq = it->reverse ? UINT32_MAX : 0;
+	iter_edge(it, &it->anchor_time, &it->anchor_seq);
 	it->status.page = CDB_INVALID_PAGE;
 	if (merge)
 	{
@@ -5049,20 +5606,13 @@ static dd_status iter_start(dd_slice_u8 block, cdb_db* db, const cdb_scan* scan,
 	{
 		if (it->sub_count != 0)
 		{
-			multi_reposition(it, it->time_lo, 0, false, 0, 0);
+			multi_reposition(it, it->anchor_time, it->anchor_seq, false, 0, 0);
 			it->exhausted = it->heap_len == 0;
 		}
 	}
 	else
 	{
-		if (it->reverse)
-		{
-			iter_position_rev(it, it->time_hi, UINT32_MAX);
-		}
-		else
-		{
-			iter_position(it, it->time_lo, 0);
-		}
+		iter_place(it, it->anchor_time, it->anchor_seq);
 		it->exhausted = it->cur_leaf == CDB_INVALID_PAGE;
 	}
 	iter_note(it, gen);
@@ -5198,31 +5748,30 @@ static dd_status iter_seek(cdb_iter* it, uint64_t time, uint32_t seq)
 	{
 		return note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0, "a merged scan cannot seek");
 	}
+	/* A new walk: what the last one buffered, and how it ended, are gone, so a failure it met is not reported
+	   against this one, and this one's failure is never hidden behind that one. */
+	it->buf_len = 0;
+	it->buf_pos = 0;
+	it->started = false;
+	it->exhausted = false;
+	iter_clamp(it, &time, &seq);
+	it->anchor_time = time;
+	it->anchor_seq = seq;
+	memset(&it->status, 0, sizeof it->status);
+	it->status.page = CDB_INVALID_PAGE;
+	it->status.error.status = DD_OK;
 	if (it->nonblocking)
 	{
 		dd_status s = read_begin(db);
 		if (s != DD_OK)
 		{
+			iter_fail(it, s);
 			return s;
 		}
 		it->seen_txn = meta_active(db)->txn_id;
 	}
-	it->buf_len = 0;
-	it->buf_pos = 0;
-	it->started = false;
-	it->exhausted = false;
-	it->anchor_time = time;
-	it->anchor_seq = seq;
-	it->status.page = CDB_INVALID_PAGE;
 	gen = db->err_gen;
-	if (it->reverse)
-	{
-		iter_position_rev(it, time, seq);
-	}
-	else
-	{
-		iter_position(it, time, seq);
-	}
+	iter_place(it, time, seq);
 	it->exhausted = it->cur_leaf == CDB_INVALID_PAGE;
 	iter_note(it, gen);
 	if (it->nonblocking)
@@ -5997,8 +6546,9 @@ dd_status cdb_delete_range(cdb_db* db, uint64_t symbol, uint64_t time_lo, uint64
 	}
 }
 
-/* Frees a chain of pages, each pinned only to read its link: leaves by next_leaf, node pages by next_node_page. */
-static dd_status free_chain(cdb_db* db, uint32_t first, bool leaves)
+/* Frees a chain of pages, each pinned only to read its link: leaves by next_leaf, node pages by next_node_page. A leaf
+   that names another symbol is DD_MALFORMED, before it is freed. */
+static dd_status free_chain(cdb_db* db, uint32_t first, bool leaves, uint64_t symbol)
 {
 	uint32_t pg = first;
 	uint64_t steps = 0;
@@ -6006,6 +6556,7 @@ static dd_status free_chain(cdb_db* db, uint32_t first, bool leaves)
 	{
 		uint8_t* b;
 		uint32_t next;
+		bool foreign;
 		dd_status s;
 		if (!chain_step(db, &steps, pg))
 		{
@@ -6017,12 +6568,98 @@ static dd_status free_chain(cdb_db* db, uint32_t first, bool leaves)
 			return pin_failure(db);
 		}
 		next = leaves ? ((const leaf_header*)b)->next_leaf : ((const node_page_header*)b)->next_node_page;
+		foreign = leaves && ((const leaf_header*)b)->symbol != symbol;
 		page_unpin(db, pg);
+		if (foreign)
+		{
+			return note(db, DD_MALFORMED, pg, 0, "a symbol's leaf chain reaches another symbol's leaf");
+		}
 		s = page_free(db, pg);
 		if (s != DD_OK)
 		{
 			return s;
 		}
+		pg = next;
+	}
+	return DD_OK;
+}
+
+/* Checks a node page in the symbol's chain is not another symbol's: DD_MALFORMED when one of its nodes is live in
+   another symbol's index. A node is judged by its leaf, which names it back only while the node is live, so the
+   first node whose leaf is the symbol's and names it back proves the page the symbol's own and ends the check. */
+static dd_status node_page_check_owner(cdb_db* db, uint32_t node_pg, uint64_t symbol)
+{
+	uint64_t total = meta_active(db)->total_pages;
+	const uint8_t* nb = page_pin(db, node_pg);
+	uint32_t used;
+	uint32_t slot;
+	if (nb == NULL)
+	{
+		return pin_failure(db);
+	}
+	used = ((const node_page_header*)nb)->used_count;
+	if (used > (uint32_t)NODE_PAGE_CAPACITY)
+	{
+		page_unpin(db, node_pg);
+		return note(db, DD_MALFORMED, node_pg, 0, "node page holds more nodes than it can");
+	}
+	for (slot = 1; slot <= used; ++slot)
+	{
+		uint32_t leaf = node_leaf(nb + NODE_PAGE_HDR + (size_t)(slot - 1) * NODE_SIZE);
+		const leaf_header* lh;
+		bool names_back;
+		bool ours;
+		if (leaf < (uint32_t)CDB_RESERVED_PAGES || leaf >= total)
+		{
+			continue; /* unlinked, or a stale link to a page long gone */
+		}
+		lh = (const leaf_header*)page_pin(db, leaf);
+		if (lh == NULL)
+		{
+			page_unpin(db, node_pg);
+			return pin_failure(db);
+		}
+		names_back = lh->skiplist_node_ref == node_ref(node_pg, slot);
+		ours = lh->symbol == symbol;
+		page_unpin(db, leaf);
+		if (names_back)
+		{
+			page_unpin(db, node_pg);
+			return ours
+			           ? DD_OK
+			           : note(db, DD_MALFORMED, node_pg, 0, "a symbol's node chain reaches another symbol's node page");
+		}
+	}
+	page_unpin(db, node_pg);
+	return DD_OK;
+}
+
+/* Checks every node page in the symbol's chain is its own, before any of them is freed. */
+static dd_status node_chain_check_owner(cdb_db* db, uint32_t first, uint64_t symbol)
+{
+	uint32_t pg = first;
+	uint64_t steps = 0;
+	while (pg != CDB_INVALID_PAGE)
+	{
+		const uint8_t* b;
+		uint32_t next;
+		dd_status s;
+		if (!chain_step(db, &steps, pg))
+		{
+			return DD_MALFORMED;
+		}
+		s = node_page_check_owner(db, pg, symbol);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		b = page_pin(db, pg);
+		if (b == NULL)
+		{
+			return pin_failure(db);
+		}
+		next = ((const node_page_header*)b)->next_node_page;
+		page_unpin(db, pg);
 		pg = next;
 	}
 	return DD_OK;
@@ -6037,6 +6674,7 @@ static dd_status symbol_drop(cdb_db* db, uint64_t symbol)
 	uint32_t hit_slot = 0;
 	uint32_t first_leaf;
 	uint32_t node_pg;
+	uint64_t root_symbol;
 	uint32_t probes;
 	uint8_t* rb;
 	uint8_t* bytes;
@@ -6082,13 +6720,23 @@ static dd_status symbol_drop(cdb_db* db, uint64_t symbol)
 	{
 		return write_failed(db, pin_failure(db));
 	}
+	root_symbol = ((const root_page*)rb)->symbol;
 	first_leaf = ((const root_page*)rb)->first_leaf;
 	node_pg = ((const root_page*)rb)->current_node_page;
 	page_unpin(db, root_pg);
-	st = free_chain(db, first_leaf, true);
+	if (root_symbol != symbol)
+	{
+		return write_failed(db, note(db, DD_MALFORMED, root_pg, 0, "a directory slot names another symbol's root"));
+	}
+	/* Node pages carry no owner, so they are checked before anything is freed. */
+	st = node_chain_check_owner(db, node_pg, symbol);
 	if (st == DD_OK)
 	{
-		st = free_chain(db, node_pg, false);
+		st = free_chain(db, first_leaf, true, symbol);
+	}
+	if (st == DD_OK)
+	{
+		st = free_chain(db, node_pg, false, symbol);
 	}
 	if (st == DD_OK)
 	{
@@ -6217,41 +6865,257 @@ dd_status cdb_backup(cdb_db* db, dd_string path, dd_error* error)
 
 /* ---- Verification ------------------------------------------------------------------------------------------- */
 
-/* Counts a problem; true for the first, whose words the caller then writes into first_error. */
-static bool vfy_first(cdb_verify_report* r)
+/* Every data page has exactly one owner: a directory slot's root, a leaf chain, a symbol's chain of node pages, or
+   the free list, as one of its own pages or one of its entries. A page two of them claim is a page a write through
+   one destroys under the other; a page none claims is lost. Verify keeps two bits a page for a window of the data
+   pages, in memory lent from the cache, and walks the whole file once a window. */
+enum
 {
-	r->errors += 1;
-	return r->errors == 1;
+	OWN_NONE = 0,
+	OWN_TAKEN = 1,
+	OWN_NODES = 2,     /* a node page of the symbol being checked: where its index nodes may lie */
+	OWN_OUTSIDE = 3,   /* what vfy_owner answers for a page outside the window */
+	VFY_KEEP_SLOTS = 8 /* the cache slots verify's walk keeps; the ones past them may lend it memory */
+};
+
+typedef struct vfy
+{
+	cdb_db* db;
+	cdb_verify_report* r;
+	uint64_t total_pages;
+	uint64_t base;     /* the first data page the map covers */
+	uint64_t span;     /* how many it covers; 0 when there was no memory for a map */
+	uint8_t* map;      /* two bits a page */
+	uint64_t* extents; /* a leaf's value extents, sorted to find two that overlap */
+	uint32_t extent_cap;
+	bool quiet; /* a later window's walk: it places pages, and reports only what it finds about their owners */
+} vfy;
+
+/* Counts a problem with the structure; true for the first, whose words the caller then writes into first_error. A
+   later window's walk repeats the first's, so it counts none. */
+static bool vfy_first(vfy* v)
+{
+	if (v->quiet)
+	{
+		return false;
+	}
+	v->r->errors += 1;
+	return v->r->errors == 1;
+}
+
+/* Counts a problem with a page's owner, which only the window holding the page sees. */
+static bool vfy_own_first(vfy* v)
+{
+	v->r->errors += 1;
+	return v->r->errors == 1;
+}
+
+static uint32_t vfy_owner(const vfy* v, uint32_t pg)
+{
+	uint64_t i;
+	if (pg < v->base || pg >= v->total_pages || (uint64_t)pg - v->base >= v->span)
+	{
+		return OWN_OUTSIDE;
+	}
+	i = (uint64_t)pg - v->base;
+	return (uint32_t)(v->map[i >> 2] >> ((i & 3) * 2)) & 3u;
+}
+
+static void vfy_set_owner(vfy* v, uint32_t pg, uint32_t owner)
+{
+	uint64_t i = (uint64_t)pg - v->base;
+	uint32_t shift = (uint32_t)(i & 3) * 2;
+	v->map[i >> 2] = (uint8_t)((v->map[i >> 2] & ~(3u << shift)) | (owner << shift));
+}
+
+/* Claims pg for owner; false, with the problem counted, when another owner has it already. */
+static bool vfy_claim(vfy* v, uint32_t pg, uint32_t owner, const char* what)
+{
+	uint32_t was = vfy_owner(v, pg);
+	if (was == OWN_OUTSIDE)
+	{
+		return true;
+	}
+	if (was != OWN_NONE)
+	{
+		if (vfy_own_first(v))
+		{
+			(void)snprintf(v->r->first_error, sizeof v->r->first_error,
+			               "page %" PRIu32 " has two owners: %s, and one before it", pg, what);
+		}
+		return false;
+	}
+	vfy_set_owner(v, pg, owner);
+	return true;
+}
+
+/* Lends verify the cache's last slots, which the scratch page follows: enough to map every data page, while the walk
+   keeps VFY_KEEP_SLOTS and every slot that is pinned or dirty, valid or not. The lent slots are emptied and the cache
+   shrinks to the ones before them until vfy_return. When the kept slots reach the last one nothing is lent, and verify
+   refuses rather than map no page and pass. *mem is the loan, *pages its length in pages: one for the extents, then
+   the map. */
+static uint32_t vfy_borrow(cdb_db* db, uint64_t data_pages, uint8_t** mem, uint32_t* pages)
+{
+	uint32_t cap = db->cache_capacity;
+	uint32_t keep = VFY_KEEP_SLOTS;
+	uint64_t want = (data_pages + (uint64_t)4 * CDB_PAGE_SIZE - 1) / ((uint64_t)4 * CDB_PAGE_SIZE);
+	uint32_t start;
+	uint32_t i;
+	for (i = 0; i < cap; ++i)
+	{
+		const cache_slot* slot = &db->slots[i];
+		if ((slot->pin_count != 0 || slot->dirty) && i + 1 > keep)
+		{
+			keep = i + 1;
+		}
+	}
+	if (keep > cap)
+	{
+		keep = cap;
+	}
+	start = (uint64_t)(cap - keep) >= want ? cap - (uint32_t)want : keep;
+	for (i = start; i < cap; ++i)
+	{
+		cache_slot* slot = &db->slots[i];
+		CDB_CHECK(slot->pin_count == 0 && !slot->dirty);
+		if (slot->valid)
+		{
+			ht_remove(db, slot->page_id);
+		}
+		slot->valid = false;
+		slot->fresh = false;
+		slot->page_id = CDB_INVALID_PAGE;
+	}
+	db->cache_capacity = start;
+	if (db->clock_hand >= start)
+	{
+		db->clock_hand = 0;
+	}
+	*mem = db->storage + (size_t)start * CDB_PAGE_SIZE;
+	*pages = cap - start + 1;
+	return cap;
+}
+
+static void vfy_return(cdb_db* db, uint32_t cap)
+{
+	db->cache_capacity = cap;
+}
+
+/* A directory page held pinned while a walk reads its slots, swapped when the walk moves to another. */
+typedef struct vfy_dir
+{
+	uint32_t page; /* CDB_INVALID_PAGE: none */
+	const uint8_t* bytes;
+} vfy_dir;
+
+static bool vfy_dir_read(cdb_db* db, vfy_dir* d, uint32_t page, uint32_t slot, symdir_slot* out)
+{
+	if (d->page != page)
+	{
+		if (d->page != CDB_INVALID_PAGE)
+		{
+			page_unpin(db, d->page);
+			d->page = CDB_INVALID_PAGE;
+		}
+		d->bytes = symdir_pin(db, page);
+		if (d->bytes == NULL)
+		{
+			return false;
+		}
+		d->page = page;
+	}
+	memcpy(out, d->bytes + (size_t)slot * sizeof(symdir_slot), sizeof *out);
+	return true;
+}
+
+static void vfy_dir_done(cdb_db* db, vfy_dir* d)
+{
+	if (d->page != CDB_INVALID_PAGE)
+	{
+		page_unpin(db, d->page);
+		d->page = CDB_INVALID_PAGE;
+	}
+}
+
+/* Checks a lookup for the live slot (at_pg, at_slot) finds it: probing from the symbol's home it must meet neither an
+   empty slot, where a lookup stops, nor another live slot for the symbol, which a lookup would answer instead. */
+static void verify_dir_reach(vfy* v, vfy_dir* d, uint32_t at_pg, uint32_t at_slot, uint64_t symbol)
+{
+	uint32_t pg = 0;
+	uint32_t slot = 0;
+	uint32_t probes;
+	symdir_locate(symbol, &pg, &slot);
+	for (probes = 0; probes < (uint32_t)SYMDIR_TOTAL_SLOTS; ++probes)
+	{
+		symdir_slot s;
+		if (pg == at_pg && slot == at_slot)
+		{
+			return;
+		}
+		if (!vfy_dir_read(v->db, d, pg, slot, &s))
+		{
+			if (vfy_first(v))
+			{
+				(void)snprintf(v->r->first_error, sizeof v->r->first_error,
+				               "symbol directory page %" PRIu32 " unreadable", pg);
+			}
+			return;
+		}
+		if (symdir_slot_empty(&s))
+		{
+			if (vfy_first(v))
+			{
+				(void)snprintf(v->r->first_error, sizeof v->r->first_error,
+				               "symbol %" PRIu64 ": its directory slot (page %" PRIu32 " slot %" PRIu32
+				               ") lies past an empty slot, where a lookup stops",
+				               symbol, at_pg, at_slot);
+			}
+			return;
+		}
+		if (symdir_slot_live(&s) && s.symbol == symbol)
+		{
+			if (vfy_first(v))
+			{
+				(void)snprintf(v->r->first_error, sizeof v->r->first_error,
+				               "symbol %" PRIu64 ": two directory slots (page %" PRIu32 " slot %" PRIu32
+				               ", and page %" PRIu32 " slot %" PRIu32 ")",
+				               symbol, pg, slot, at_pg, at_slot);
+			}
+			return;
+		}
+		symdir_step(&pg, &slot);
+	}
 }
 
 /* Checks a leaf's own layout and the order of its keys after (*prev_time, *prev_seq). */
-static void verify_leaf(const uint8_t* lb, uint32_t lp, uint64_t symbol, const root_page* root, uint32_t prev_leaf,
-                        bool* have_prev, uint64_t* prev_time, uint32_t* prev_seq, cdb_verify_report* r)
+static void verify_leaf(vfy* v, const uint8_t* lb, uint32_t lp, uint64_t symbol, const root_page* root,
+                        uint32_t prev_leaf, bool* have_prev, uint64_t* prev_time, uint32_t* prev_seq)
 {
+	cdb_verify_report* r = v->r;
 	const leaf_header* h = (const leaf_header*)lb;
 	uint32_t count = leaf_count(lb);
 	uint32_t i;
-	if (h->symbol != symbol && vfy_first(r))
+	if (h->symbol != symbol && vfy_first(v))
 	{
 		(void)snprintf(r->first_error, sizeof r->first_error, "leaf %" PRIu32 ": symbol %" PRIu64 ", expected %" PRIu64,
 		               lp, h->symbol, symbol);
 	}
-	if (h->record_size != root->record_size && vfy_first(r))
+	if (h->record_size != root->record_size && vfy_first(v))
 	{
 		(void)snprintf(r->first_error, sizeof r->first_error,
 		               "leaf %" PRIu32 ": record_size %" PRIu32 ", root says %" PRIu32, lp, h->record_size,
 		               root->record_size);
 	}
-	if (h->prev_leaf != prev_leaf && vfy_first(r))
+	if (h->prev_leaf != prev_leaf && vfy_first(v))
 	{
 		(void)snprintf(r->first_error, sizeof r->first_error,
 		               "leaf %" PRIu32 ": prev_leaf %" PRIu32 ", expected %" PRIu32, lp, h->prev_leaf, prev_leaf);
 	}
-	if (h->record_count == 0 && vfy_first(r))
+	if (h->record_count == 0 && vfy_first(v))
 	{
 		(void)snprintf(r->first_error, sizeof r->first_error, "leaf %" PRIu32 ": an empty leaf left in the chain", lp);
 	}
-	if (leaf_damaged(lb) && vfy_first(r))
+	if (leaf_damaged(lb) && vfy_first(v))
 	{
 		(void)snprintf(r->first_error, sizeof r->first_error,
 		               "leaf %" PRIu32 ": %" PRIu32 " records do not fit its layout (heap bottom %" PRIu32 ")", lp,
@@ -6262,7 +7126,7 @@ static void verify_leaf(const uint8_t* lb, uint32_t lp, uint64_t symbol, const r
 		uint64_t kt;
 		uint32_t ks;
 		leaf_key_at(lb, i, &kt, &ks);
-		if (*have_prev && key_cmp(kt, ks, *prev_time, *prev_seq) <= 0 && vfy_first(r))
+		if (*have_prev && key_cmp(kt, ks, *prev_time, *prev_seq) <= 0 && vfy_first(v))
 		{
 			(void)snprintf(r->first_error, sizeof r->first_error,
 			               "leaf %" PRIu32 " slot %" PRIu32 ": key %" PRIu64 "/%" PRIu32 " not above %" PRIu64
@@ -6276,7 +7140,8 @@ static void verify_leaf(const uint8_t* lb, uint32_t lp, uint64_t symbol, const r
 		{
 			uint32_t offset = slot_value_offset(lb, i);
 			uint32_t len = slot_value_len(lb, i);
-			if ((offset < h->value_heap_bottom || (uint64_t)offset + len > PAGE_BODY) && vfy_first(r))
+			if ((offset < h->value_heap_bottom || (uint64_t)offset + len > PAGE_BODY || len > CDB_MAX_VALUE) &&
+			    vfy_first(v))
 			{
 				(void)snprintf(r->first_error, sizeof r->first_error,
 				               "leaf %" PRIu32 " slot %" PRIu32 ": value [%" PRIu32 ",+%" PRIu32 ") outside the heap",
@@ -6292,7 +7157,7 @@ static void verify_leaf(const uint8_t* lb, uint32_t lp, uint64_t symbol, const r
 		uint32_t ls;
 		leaf_key_at(lb, 0, &ft, &fs);
 		leaf_key_at(lb, count - 1, &lt, &ls);
-		if ((h->min_time != ft || h->max_time != lt) && vfy_first(r))
+		if ((h->min_time != ft || h->max_time != lt) && vfy_first(v))
 		{
 			(void)snprintf(r->first_error, sizeof r->first_error,
 			               "leaf %" PRIu32 ": header range %" PRIu64 "..%" PRIu64 ", records %" PRIu64 "..%" PRIu64, lp,
@@ -6301,101 +7166,303 @@ static void verify_leaf(const uint8_t* lb, uint32_t lp, uint64_t symbol, const r
 	}
 }
 
-/* Checks every level of the symbol's skip list ascends, and each node's key is its leaf's first. */
-static void verify_index(cdb_db* db, uint64_t symbol, const root_page* root, uint64_t limit, cdb_verify_report* r)
+/* Sorts a ascending: a heapsort, in place. */
+static void vfy_sort(uint64_t* a, uint32_t n)
 {
-	uint32_t lvl;
-	for (lvl = 0; lvl < CDB_MAX_LEVEL; ++lvl)
+	uint32_t start = n / 2;
+	uint32_t end = n;
+	while (end > 1)
 	{
-		uint64_t ref = root->head_forward[lvl];
-		uint64_t steps = 0;
-		uint64_t nt = 0;
-		uint32_t ns = 0;
-		bool have = false;
-		while (ref != NODE_REF_NIL)
+		uint32_t root;
+		if (start > 0)
 		{
-			uint32_t np = 0;
-			const uint8_t* n;
-			uint64_t ft;
-			uint32_t fs;
-			uint32_t lpg;
-			uint64_t next;
-			steps += 1;
-			if (steps > limit)
+			start -= 1;
+		}
+		else
+		{
+			uint64_t t;
+			end -= 1;
+			t = a[end];
+			a[end] = a[0];
+			a[0] = t;
+		}
+		root = start;
+		for (;;)
+		{
+			uint32_t child = 2 * root + 1;
+			uint64_t t;
+			if (child >= end)
 			{
-				if (vfy_first(r))
-				{
-					(void)snprintf(r->first_error, sizeof r->first_error,
-					               "symbol %" PRIu64 " level %" PRIu32 ": node chain exceeds %" PRIu64 " (cycle?)",
-					               symbol, lvl, limit);
-				}
 				break;
 			}
-			n = node_load(db, ref, &np);
-			if (n == NULL)
+			if (child + 1 < end && a[child + 1] > a[child])
 			{
-				if (vfy_first(r))
-				{
-					(void)snprintf(r->first_error, sizeof r->first_error,
-					               "symbol %" PRIu64 " level %" PRIu32 ": node page unreadable", symbol, lvl);
-				}
+				child += 1;
+			}
+			if (a[root] >= a[child])
+			{
 				break;
 			}
-			ft = node_first_time(n);
-			fs = node_first_seq(n);
-			lpg = node_leaf(n);
-			next = node_forward(n, lvl);
-			page_unpin(db, np);
-			if (have && key_cmp(ft, fs, nt, ns) <= 0 && vfy_first(r))
-			{
-				(void)snprintf(r->first_error, sizeof r->first_error,
-				               "symbol %" PRIu64 " level %" PRIu32 ": node key %" PRIu64 "/%" PRIu32
-				               " not above %" PRIu64 "/%" PRIu32,
-				               symbol, lvl, ft, fs, nt, ns);
-			}
-			nt = ft;
-			ns = fs;
-			have = true;
-			if (lpg != CDB_INVALID_PAGE)
-			{
-				const uint8_t* lb = page_pin(db, lpg);
-				if (lb == NULL)
-				{
-					if (vfy_first(r))
-					{
-						(void)snprintf(r->first_error, sizeof r->first_error,
-						               "symbol %" PRIu64 " level %" PRIu32 ": leaf %" PRIu32 " unreadable", symbol, lvl,
-						               lpg);
-					}
-				}
-				else
-				{
-					const leaf_header* h = (const leaf_header*)lb;
-					uint64_t kt = 0;
-					uint32_t ks = 0;
-					if (leaf_count(lb) != 0)
-					{
-						leaf_key_at(lb, 0, &kt, &ks);
-					}
-					if ((h->symbol != symbol || leaf_count(lb) == 0 || kt != ft || ks != fs) && vfy_first(r))
-					{
-						(void)snprintf(r->first_error, sizeof r->first_error,
-						               "symbol %" PRIu64 " level %" PRIu32 ": node key %" PRIu64 "/%" PRIu32
-						               " does not match leaf %" PRIu32,
-						               symbol, lvl, ft, fs, lpg);
-					}
-					page_unpin(db, lpg);
-				}
-			}
-			ref = next;
+			t = a[root];
+			a[root] = a[child];
+			a[child] = t;
+			root = child;
 		}
 	}
 }
 
-static void verify_symbol(cdb_db* db, uint64_t symbol, uint32_t root_pg, cdb_verify_report* r)
+/* Checks no two of a variable-width leaf's values share bytes, where a write to one would change the other. Values
+   verify_leaf found outside the heap are left to it. */
+static void verify_values(vfy* v, const uint8_t* lb, uint32_t lp)
 {
-	const uint8_t* rb = page_pin(db, root_pg);
+	const leaf_header* h = (const leaf_header*)lb;
+	uint32_t count = leaf_count(lb);
+	uint32_t n = 0;
+	uint32_t i;
+	if (h->record_size != 0 || leaf_damaged(lb) || count > v->extent_cap || v->quiet)
+	{
+		return;
+	}
+	for (i = 0; i < count; ++i)
+	{
+		uint32_t offset = slot_value_offset(lb, i);
+		uint32_t len = slot_value_len(lb, i);
+		if (len == 0 || offset < h->value_heap_bottom || (uint64_t)offset + len > PAGE_BODY)
+		{
+			continue;
+		}
+		v->extents[n] = ((uint64_t)offset << 16) | len;
+		n += 1;
+	}
+	vfy_sort(v->extents, n);
+	for (i = 1; i < n; ++i)
+	{
+		uint64_t end = (v->extents[i - 1] >> 16) + (v->extents[i - 1] & 0xFFFFu);
+		uint64_t next = v->extents[i] >> 16;
+		if (end > next)
+		{
+			if (vfy_first(v))
+			{
+				(void)snprintf(v->r->first_error, sizeof v->r->first_error,
+				               "leaf %" PRIu32 ": the values at %" PRIu64 " and %" PRIu64 " overlap", lp,
+				               v->extents[i - 1] >> 16, next);
+			}
+			return;
+		}
+	}
+}
+
+/* Claims the symbol's chain of node pages as OWN_NODES, where its index nodes must lie; the count of pages claimed,
+   which vfy_release_nodes then walks again. */
+static uint64_t vfy_claim_nodes(vfy* v, uint64_t symbol, uint32_t first)
+{
+	cdb_db* db = v->db;
+	cdb_verify_report* r = v->r;
+	uint32_t pg = first;
+	uint64_t pages = 0;
+	while (pg != CDB_INVALID_PAGE)
+	{
+		const uint8_t* b;
+		const node_page_header* h;
+		uint32_t next;
+		if (pages >= v->total_pages)
+		{
+			if (vfy_first(v))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "symbol %" PRIu64 ": node page chain longer than the file (cycle?)", symbol);
+			}
+			break;
+		}
+		if (pg < (uint32_t)CDB_RESERVED_PAGES || pg >= v->total_pages)
+		{
+			if (vfy_first(v))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "symbol %" PRIu64 ": node page %" PRIu32 " out of range", symbol, pg);
+			}
+			break;
+		}
+		if (!vfy_claim(v, pg, OWN_NODES, "a node page"))
+		{
+			break;
+		}
+		pages += 1;
+		b = page_pin(db, pg);
+		if (b == NULL)
+		{
+			if (vfy_first(v))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "symbol %" PRIu64 ": node page %" PRIu32 " unreadable", symbol, pg);
+			}
+			break;
+		}
+		h = (const node_page_header*)b;
+		if (h->used_count > NODE_PAGE_CAPACITY && vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "node page %" PRIu32 ": %" PRIu32 " nodes, more than it holds", pg, h->used_count);
+		}
+		next = h->next_node_page;
+		page_unpin(db, pg);
+		pg = next;
+	}
+	return pages;
+}
+
+/* Hands the first pages of the node-page chain vfy_claim_nodes claimed on as OWN_TAKEN, so no other symbol's index
+   may use them. */
+static void vfy_release_nodes(vfy* v, uint32_t first, uint64_t pages)
+{
+	cdb_db* db = v->db;
+	uint32_t pg = first;
+	uint64_t i;
+	for (i = 0; i < pages && pg != CDB_INVALID_PAGE; ++i)
+	{
+		const uint8_t* b;
+		uint32_t next;
+		if (vfy_owner(v, pg) == OWN_NODES)
+		{
+			vfy_set_owner(v, pg, OWN_TAKEN);
+		}
+		b = page_pin(db, pg);
+		if (b == NULL)
+		{
+			return;
+		}
+		next = ((const node_page_header*)b)->next_node_page;
+		page_unpin(db, pg);
+		pg = next;
+	}
+}
+
+/* Checks leaf lp's index node against cursor, the node each level of the index has yet to reach. The index must
+   follow the leaf chain: level 0 meets every leaf's node in order, and each higher level the subsequence of nodes at
+   least that tall. So the leaf's node must be the next at level 0 and at every level below its height, name lp and
+   lp's first key, lie in one of the symbol's node pages, and link nothing above its height; then each of its levels
+   moves on. False once the index and the chain part, after which the symbol's index is not compared further. */
+static bool verify_node(vfy* v, uint64_t symbol, const uint8_t* lb, uint32_t lp, uint64_t* cursor)
+{
+	cdb_db* db = v->db;
+	cdb_verify_report* r = v->r;
+	uint64_t ref = ((const leaf_header*)lb)->skiplist_node_ref;
+	uint32_t owner;
+	uint32_t np = 0;
+	const uint8_t* n;
+	uint32_t level;
+	uint32_t lvl;
+	bool linked = true;
+	if (ref == NODE_REF_NIL || ref != cursor[0])
+	{
+		if (vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 " leaf %" PRIu32 ": index node %#" PRIx64
+			               ", but the index reaches %#" PRIx64,
+			               symbol, lp, ref, cursor[0]);
+		}
+		return false;
+	}
+	owner = vfy_owner(v, node_ref_page(ref));
+	if (owner != OWN_NODES && owner != OWN_OUTSIDE)
+	{
+		if (vfy_own_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 " leaf %" PRIu32 ": index node in page %" PRIu32
+			               ", not one of the symbol's node pages",
+			               symbol, lp, node_ref_page(ref));
+		}
+		return false;
+	}
+	n = node_load(db, ref, &np);
+	if (n == NULL)
+	{
+		if (vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 " leaf %" PRIu32 ": index node %#" PRIx64 " unreadable", symbol, lp, ref);
+		}
+		return false;
+	}
+	if (!node_level_valid(n))
+	{
+		if (vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 " leaf %" PRIu32 ": index node height %" PRIu32, symbol, lp,
+			               (uint32_t)n[NODE_LEVEL]);
+		}
+		page_unpin(db, np);
+		return false;
+	}
+	level = node_level(n);
+	if (node_leaf(n) != lp && vfy_first(v))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "symbol %" PRIu64 " leaf %" PRIu32 ": its index node names leaf %" PRIu32, symbol, lp,
+		               node_leaf(n));
+	}
+	if (leaf_count(lb) != 0)
+	{
+		uint64_t kt;
+		uint32_t ks;
+		leaf_key_at(lb, 0, &kt, &ks);
+		if ((node_first_time(n) != kt || node_first_seq(n) != ks) && vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 " leaf %" PRIu32 ": index key %" PRIu64 "/%" PRIu32
+			               ", first record %" PRIu64 "/%" PRIu32,
+			               symbol, lp, node_first_time(n), node_first_seq(n), kt, ks);
+		}
+	}
+	for (lvl = 1; lvl < level && linked; ++lvl)
+	{
+		if (cursor[lvl] != ref)
+		{
+			linked = false;
+			if (vfy_first(v))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "symbol %" PRIu64 " leaf %" PRIu32 ": level %" PRIu32 " of the index skips its node",
+				               symbol, lp, lvl);
+			}
+		}
+	}
+	for (lvl = level; lvl < CDB_MAX_LEVEL && linked; ++lvl)
+	{
+		if (node_forward(n, lvl) != NODE_REF_NIL)
+		{
+			linked = false;
+			if (vfy_first(v))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "symbol %" PRIu64 " leaf %" PRIu32 ": its index node links level %" PRIu32
+				               ", above its height %" PRIu32,
+				               symbol, lp, lvl, level);
+			}
+		}
+	}
+	if (linked)
+	{
+		for (lvl = 0; lvl < level; ++lvl)
+		{
+			cursor[lvl] = node_forward(n, lvl);
+		}
+	}
+	page_unpin(db, np);
+	return linked;
+}
+
+static void verify_symbol(vfy* v, uint64_t symbol, uint32_t root_pg)
+{
+	cdb_db* db = v->db;
+	cdb_verify_report* r = v->r;
+	const uint8_t* rb;
 	root_page root;
+	uint64_t cursor[CDB_MAX_LEVEL];
+	uint64_t node_pages;
 	uint64_t leaves = 0;
 	uint64_t records = 0;
 	uint64_t seen_min = UINT64_MAX;
@@ -6405,11 +7472,19 @@ static void verify_symbol(cdb_db* db, uint64_t symbol, uint32_t root_pg, cdb_ver
 	uint64_t prev_time = 0;
 	uint32_t prev_seq = 0;
 	bool have_prev = false;
+	bool indexed = true;
+	uint32_t levels_used = 0;
 	uint64_t limit;
 	uint32_t lp;
+	uint32_t lvl;
+	if (!vfy_claim(v, root_pg, OWN_TAKEN, "a symbol's root"))
+	{
+		return;
+	}
+	rb = page_pin(db, root_pg);
 	if (rb == NULL)
 	{
-		if (vfy_first(r))
+		if (vfy_first(v))
 		{
 			(void)snprintf(r->first_error, sizeof r->first_error,
 			               "symbol %" PRIu64 ": root page %" PRIu32 " unreadable", symbol, root_pg);
@@ -6418,13 +7493,31 @@ static void verify_symbol(cdb_db* db, uint64_t symbol, uint32_t root_pg, cdb_ver
 	}
 	memcpy(&root, rb, sizeof root); /* a copy: leaves are pinned below */
 	page_unpin(db, root_pg);
-	if (root.symbol != symbol && vfy_first(r))
+	if (root.symbol != symbol && vfy_first(v))
 	{
 		(void)snprintf(r->first_error, sizeof r->first_error, "symbol %" PRIu64 ": root page holds %" PRIu64, symbol,
 		               root.symbol);
 	}
+	for (lvl = 0; lvl < CDB_MAX_LEVEL; ++lvl)
+	{
+		cursor[lvl] = root.head_forward[lvl];
+		if (cursor[lvl] != NODE_REF_NIL)
+		{
+			levels_used = lvl + 1;
+		}
+	}
+	/* A descent starts at current_max_level, so a level above it would be skipped, and its links never mended. */
+	if ((root.current_max_level < 1 || root.current_max_level > CDB_MAX_LEVEL ||
+	     levels_used > root.current_max_level) &&
+	    vfy_first(v))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "symbol %" PRIu64 ": current_max_level %" PRIu32 ", but %" PRIu32 " levels are in use", symbol,
+		               (uint32_t)root.current_max_level, levels_used);
+	}
+	node_pages = vfy_claim_nodes(v, symbol, root.current_node_page);
 	/* A damaged next_leaf could form a cycle, so the walk is bounded, by a count the file cannot inflate. */
-	limit = (root.leaf_count < meta_active(db)->total_pages ? root.leaf_count : meta_active(db)->total_pages) + 8;
+	limit = (root.leaf_count < v->total_pages ? root.leaf_count : v->total_pages) + 8;
 	lp = root.first_leaf;
 	while (lp != CDB_INVALID_PAGE)
 	{
@@ -6433,25 +7526,34 @@ static void verify_symbol(cdb_db* db, uint64_t symbol, uint32_t root_pg, cdb_ver
 		uint32_t next;
 		if (leaves >= limit)
 		{
-			if (vfy_first(r))
+			if (vfy_first(v))
 			{
 				(void)snprintf(r->first_error, sizeof r->first_error,
 				               "symbol %" PRIu64 ": leaf chain exceeds %" PRIu64 " leaves (cycle?)", symbol, limit);
 			}
-			return;
+			break;
+		}
+		if (!vfy_claim(v, lp, OWN_TAKEN, "a leaf"))
+		{
+			break;
 		}
 		lb = page_pin(db, lp);
 		if (lb == NULL)
 		{
-			if (vfy_first(r))
+			if (vfy_first(v))
 			{
 				(void)snprintf(r->first_error, sizeof r->first_error,
 				               "symbol %" PRIu64 ": leaf page %" PRIu32 " unreadable", symbol, lp);
 			}
-			return;
+			break;
 		}
 		h = (const leaf_header*)lb;
-		verify_leaf(lb, lp, symbol, &root, prev_leaf, &have_prev, &prev_time, &prev_seq, r);
+		verify_leaf(v, lb, lp, symbol, &root, prev_leaf, &have_prev, &prev_time, &prev_seq);
+		verify_values(v, lb, lp);
+		if (indexed)
+		{
+			indexed = verify_node(v, symbol, lb, lp, cursor);
+		}
 		if (leaf_count(lb) != 0)
 		{
 			if (h->min_time < seen_min)
@@ -6471,148 +7573,258 @@ static void verify_symbol(cdb_db* db, uint64_t symbol, uint32_t root_pg, cdb_ver
 		page_unpin(db, lp);
 		lp = next;
 	}
-	if (leaves != root.leaf_count && vfy_first(r))
+	if (lp == CDB_INVALID_PAGE)
 	{
-		(void)snprintf(r->first_error, sizeof r->first_error,
-		               "symbol %" PRIu64 ": walked %" PRIu64 " leaves, root says %" PRIu64, symbol, leaves,
-		               root.leaf_count);
+		if (leaves != root.leaf_count && vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 ": walked %" PRIu64 " leaves, root says %" PRIu64, symbol, leaves,
+			               root.leaf_count);
+		}
+		if (records != root.record_count && vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 ": counted %" PRIu64 " records, root says %" PRIu64, symbol, records,
+			               root.record_count);
+		}
+		if (last_leaf != root.last_leaf && vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 ": chain ends at %" PRIu32 ", root says %" PRIu32, symbol, last_leaf,
+			               root.last_leaf);
+		}
+		if (records != 0 && (root.min_time != seen_min || root.max_time != seen_max) && vfy_first(v))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 ": root range %" PRIu64 "..%" PRIu64 ", leaves %" PRIu64 "..%" PRIu64,
+			               symbol, root.min_time, root.max_time, seen_min, seen_max);
+		}
+		/* A node the leaf chain never met: a lookup that lands on it finds a leaf the chain does not hold. */
+		for (lvl = 0; lvl < CDB_MAX_LEVEL && indexed; ++lvl)
+		{
+			if (cursor[lvl] != NODE_REF_NIL)
+			{
+				indexed = false;
+				if (vfy_first(v))
+				{
+					(void)snprintf(r->first_error, sizeof r->first_error,
+					               "symbol %" PRIu64 ": level %" PRIu32 " of the index holds node %#" PRIx64
+					               ", which no leaf in the chain names",
+					               symbol, lvl, cursor[lvl]);
+				}
+			}
+		}
 	}
-	if (records != root.record_count && vfy_first(r))
+	vfy_release_nodes(v, root.current_node_page, node_pages);
+	if (!v->quiet)
 	{
-		(void)snprintf(r->first_error, sizeof r->first_error,
-		               "symbol %" PRIu64 ": counted %" PRIu64 " records, root says %" PRIu64, symbol, records,
-		               root.record_count);
+		r->leaves += leaves;
+		r->records += records;
+		r->symbols += 1;
 	}
-	if (last_leaf != root.last_leaf && vfy_first(r))
-	{
-		(void)snprintf(r->first_error, sizeof r->first_error,
-		               "symbol %" PRIu64 ": chain ends at %" PRIu32 ", root says %" PRIu32, symbol, last_leaf,
-		               root.last_leaf);
-	}
-	if (records != 0 && (root.min_time != seen_min || root.max_time != seen_max) && vfy_first(r))
-	{
-		(void)snprintf(r->first_error, sizeof r->first_error,
-		               "symbol %" PRIu64 ": root range %" PRIu64 "..%" PRIu64 ", leaves %" PRIu64 "..%" PRIu64, symbol,
-		               root.min_time, root.max_time, seen_min, seen_max);
-	}
-	verify_index(db, symbol, &root, limit, r);
-	r->leaves += leaves;
-	r->records += records;
-	r->symbols += 1;
 }
 
-static dd_status verify(cdb_db* db, cdb_verify_report* out)
+/* Walks every directory slot: each live one must be where a lookup finds it, and its symbol is checked whole. */
+static void verify_directory(vfy* v)
 {
-	const meta_page* m;
-	uint64_t total_pages;
-	uint64_t fl_pages = 0;
-	uint32_t fl;
+	cdb_db* db = v->db;
+	vfy_dir walk = {CDB_INVALID_PAGE, NULL};
+	vfy_dir probe = {CDB_INVALID_PAGE, NULL};
+	uint64_t live = 0;
+	bool whole = true;
 	uint32_t pg;
-	dd_status s = read_begin(db);
-	if (s != DD_OK)
-	{
-		return s;
-	}
-	m = meta_active(db);
-	total_pages = m->total_pages;
 	for (pg = CDB_SYMDIR_START; pg < (uint32_t)(CDB_SYMDIR_START + CDB_SYMDIR_PAGES); ++pg)
 	{
 		uint32_t i;
 		for (i = 0; i < (uint32_t)SYMDIR_SLOTS_PER_PAGE; ++i)
 		{
-			const uint8_t* bytes = symdir_pin(db, pg);
 			symdir_slot slot;
-			if (bytes == NULL)
+			if (!vfy_dir_read(db, &walk, pg, i, &slot))
 			{
-				if (vfy_first(out))
+				whole = false;
+				if (vfy_first(v))
 				{
-					(void)snprintf(out->first_error, sizeof out->first_error,
+					(void)snprintf(v->r->first_error, sizeof v->r->first_error,
 					               "symbol directory page %" PRIu32 " unreadable", pg);
 				}
 				break;
 			}
-			memcpy(&slot, bytes + (size_t)i * sizeof(symdir_slot), sizeof slot);
-			page_unpin(db, pg);
 			if (!symdir_slot_live(&slot))
 			{
 				continue;
 			}
-			if (slot.root_page < (uint32_t)CDB_RESERVED_PAGES || slot.root_page >= total_pages)
+			live += 1;
+			if (!v->quiet)
 			{
-				if (vfy_first(out))
+				verify_dir_reach(v, &probe, pg, i, slot.symbol);
+			}
+			if (slot.root_page < (uint32_t)CDB_RESERVED_PAGES || slot.root_page >= v->total_pages)
+			{
+				if (vfy_first(v))
 				{
-					(void)snprintf(out->first_error, sizeof out->first_error,
+					(void)snprintf(v->r->first_error, sizeof v->r->first_error,
 					               "symbol %" PRIu64 ": root page %" PRIu32 " out of range", slot.symbol,
 					               slot.root_page);
 				}
 				continue;
 			}
-			verify_symbol(db, slot.symbol, slot.root_page, out);
+			verify_symbol(v, slot.symbol, slot.root_page);
 		}
 	}
-	/* A damaged free list would hand one page out twice, so it is walked too. */
-	fl = m->freelist_head;
+	vfy_dir_done(db, &probe);
+	vfy_dir_done(db, &walk);
+	if (whole && live != meta_active(db)->symbol_count && vfy_first(v))
+	{
+		(void)snprintf(v->r->first_error, sizeof v->r->first_error,
+		               "the directory holds %" PRIu64 " symbols, the meta page says %" PRIu32, live,
+		               meta_active(db)->symbol_count);
+	}
+}
+
+/* Walks the free list, claiming its pages and its entries: a page it holds that something else uses would be handed
+   out over that use. */
+static void verify_free_list(vfy* v)
+{
+	cdb_db* db = v->db;
+	cdb_verify_report* r = v->r;
+	uint64_t fl_pages = 0;
+	uint64_t entries = 0;
+	uint32_t fl = meta_active(db)->freelist_head;
 	while (fl != CDB_INVALID_PAGE)
 	{
 		const uint8_t* fb;
 		const freelist_header* fp;
 		uint32_t next;
 		fl_pages += 1;
-		if (fl_pages > total_pages)
+		if (fl_pages > v->total_pages)
 		{
-			if (vfy_first(out))
+			if (vfy_first(v))
 			{
-				(void)snprintf(out->first_error, sizeof out->first_error, "free list longer than the file (cycle?)");
+				(void)snprintf(r->first_error, sizeof r->first_error, "free list longer than the file (cycle?)");
 			}
 			break;
 		}
-		if (fl < (uint32_t)CDB_RESERVED_PAGES || fl >= total_pages)
+		if (fl < (uint32_t)CDB_RESERVED_PAGES || fl >= v->total_pages)
 		{
-			if (vfy_first(out))
+			if (vfy_first(v))
 			{
-				(void)snprintf(out->first_error, sizeof out->first_error, "free list page %" PRIu32 " out of range",
-				               fl);
+				(void)snprintf(r->first_error, sizeof r->first_error, "free list page %" PRIu32 " out of range", fl);
 			}
+			break;
+		}
+		if (!vfy_claim(v, fl, OWN_TAKEN, "a free-list page"))
+		{
 			break;
 		}
 		fb = page_pin(db, fl);
 		if (fb == NULL)
 		{
-			if (vfy_first(out))
+			if (vfy_first(v))
 			{
-				(void)snprintf(out->first_error, sizeof out->first_error, "free list page %" PRIu32 " unreadable", fl);
+				(void)snprintf(r->first_error, sizeof r->first_error, "free list page %" PRIu32 " unreadable", fl);
 			}
 			break;
 		}
 		fp = (const freelist_header*)fb;
 		if (fp->count > FREELIST_CAPACITY)
 		{
-			if (vfy_first(out))
+			if (vfy_first(v))
 			{
-				(void)snprintf(out->first_error, sizeof out->first_error,
+				(void)snprintf(r->first_error, sizeof r->first_error,
 				               "free list page %" PRIu32 ": count %" PRIu32 " exceeds capacity", fl, fp->count);
 			}
 		}
 		else
 		{
 			uint32_t i;
-			out->free_pages += fp->count;
+			entries += fp->count;
 			for (i = 0; i < fp->count; ++i)
 			{
 				uint32_t entry = get_u32(fb + sizeof(freelist_header) + (size_t)4 * i);
-				if ((entry < (uint32_t)CDB_RESERVED_PAGES || entry >= total_pages) && vfy_first(out))
+				if (entry < (uint32_t)CDB_RESERVED_PAGES || entry >= v->total_pages)
 				{
-					(void)snprintf(out->first_error, sizeof out->first_error,
-					               "free list page %" PRIu32 " entry %" PRIu32 ": page %" PRIu32 " out of range", fl, i,
-					               entry);
+					if (vfy_first(v))
+					{
+						(void)snprintf(r->first_error, sizeof r->first_error,
+						               "free list page %" PRIu32 " entry %" PRIu32 ": page %" PRIu32 " out of range",
+						               fl, i, entry);
+					}
+					continue;
 				}
+				(void)vfy_claim(v, entry, OWN_TAKEN, "a free page");
 			}
 		}
 		next = fp->next_page;
 		page_unpin(db, fl);
 		fl = next;
 	}
-	out->free_pages += fl_pages; /* the list's own pages are free space too */
+	if (!v->quiet)
+	{
+		r->free_pages += entries + fl_pages; /* the list's own pages are free space too */
+	}
+}
+
+/* Counts the window's pages nothing claimed: lost to every structure, neither in use nor free. */
+static void verify_lost(vfy* v)
+{
+	uint64_t end = v->base + v->span < v->total_pages ? v->base + v->span : v->total_pages;
+	uint64_t pg;
+	for (pg = v->base; pg < end; ++pg)
+	{
+		if (vfy_owner(v, (uint32_t)pg) == OWN_NONE && vfy_own_first(v))
+		{
+			(void)snprintf(v->r->first_error, sizeof v->r->first_error, "page %" PRIu64 " is neither in use nor free",
+			               pg);
+		}
+	}
+}
+
+static dd_status verify(cdb_db* db, cdb_verify_report* out)
+{
+	vfy v;
+	uint8_t* mem = NULL;
+	uint32_t pages = 0;
+	uint32_t cap;
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	memset(&v, 0, sizeof v);
+	v.db = db;
+	v.r = out;
+	v.total_pages = meta_active(db)->total_pages;
+	cap = vfy_borrow(db, v.total_pages > CDB_RESERVED_PAGES ? v.total_pages - CDB_RESERVED_PAGES : 0, &mem, &pages);
+	v.extents = (uint64_t*)(void*)mem;
+	v.extent_cap = CDB_PAGE_SIZE / sizeof(uint64_t);
+	v.map = mem + CDB_PAGE_SIZE;
+	v.span = (uint64_t)(pages - 1) * CDB_PAGE_SIZE * 4;
+	v.base = CDB_RESERVED_PAGES;
+	if (v.span == 0 && v.total_pages > CDB_RESERVED_PAGES)
+	{
+		vfy_return(db, cap);
+		file_unlock(db);
+		return note(db, DD_LIMIT, CDB_INVALID_PAGE, 0,
+		            "pinned or dirty cache slots leave no room to map the file's pages for verify");
+	}
+	for (;;)
+	{
+		if (v.span != 0 && v.base < v.total_pages)
+		{
+			uint64_t covered = v.total_pages - v.base < v.span ? v.total_pages - v.base : v.span;
+			memset(v.map, 0, (size_t)((covered + 3) / 4));
+		}
+		verify_directory(&v);
+		verify_free_list(&v);
+		verify_lost(&v);
+		if (v.span == 0 || v.total_pages - v.base <= v.span)
+		{
+			break;
+		}
+		v.base += v.span;
+		v.quiet = true;
+	}
+	vfy_return(db, cap);
 	file_unlock(db);
 	return out->errors != 0 ? DD_MALFORMED : DD_OK;
 }
@@ -6664,22 +7876,27 @@ void cdb_stats_get(cdb_db* db, cdb_stats* out)
 	fl = m->freelist_head;
 	while (fl != CDB_INVALID_PAGE && out->free_pages <= out->total_pages)
 	{
-		const uint8_t* fb = page_pin(db, fl);
-		const freelist_header* fp;
-		uint32_t next;
-		if (fb == NULL)
+		/* Read without a lock, a page may be part of a commit that is then undone: it must not stay in the cache. */
+		const freelist_header* fp = (const freelist_header*)db->scratch;
+		if (!page_is_data(db, fl))
 		{
 			break;
 		}
-		fp = (const freelist_header*)fb;
-		next = fp->next_page;
+		i = db->ht[ht_probe(db, fl)];
+		if (i != HT_EMPTY)
+		{
+			fp = (const freelist_header*)db->slots[i].bytes;
+		}
+		else if (page_read_checked(db, fl, db->scratch) != DD_OK)
+		{
+			break;
+		}
 		if (fp->count <= FREELIST_CAPACITY)
 		{
 			out->free_pages += fp->count;
 		}
 		out->free_pages += 1; /* the list page is free space too */
-		page_unpin(db, fl);
-		fl = next;
+		fl = fp->next_page;
 	}
 }
 
@@ -6799,4 +8016,22 @@ uint32_t cdb_debug_check(const cdb_db* db, dd_error* first)
 		(void)fail_text(first, DD_INVALID_ARGUMENT, text);
 	}
 	return problems;
+}
+
+bool cdb_debug_hold(cdb_db* db, uint32_t page_id, bool dirty)
+{
+	if (page_pin_cached(db, page_id) == NULL)
+	{
+		return false;
+	}
+	if (dirty)
+	{
+		page_dirty(db, page_id);
+	}
+	return true;
+}
+
+void cdb_debug_unpin(cdb_db* db, uint32_t page_id)
+{
+	page_unpin(db, page_id);
 }

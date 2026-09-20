@@ -16,9 +16,9 @@
    lock between chunks instead. The file is little-endian, and the library runs only on little-endian processors:
    cdb_db_init refuses another.
 
-   Crash safety. A normal commit flushes data pages before writing and flushing the inactive meta page. Format v7
-   updates existing data pages in place, so a crash or I/O error mid-commit can expose partial changes even when
-   the database opens (docs/design.md, "What v7 cannot recover").
+   Crash safety. A synced commit is all or nothing: a crash or I/O error during it leaves the commit before or this one,
+   whole. An undo journal at the end of the file puts back the pages it changed in place. CDB_WRITE_NOSYNC gives that up
+   (docs/design.md, "Durability and crash safety").
 
    Errors. A fallible call returns a dd_status and, when it fails, fills the dd_error it was given (which may be null)
    with the status and words; where a page or the system's error code is involved, cdb_db_last_error says which. */
@@ -74,7 +74,7 @@ enum
 /* cdb_write's flags. */
 enum
 {
-	CDB_WRITE_NOSYNC = 1 /* skip both flushes; an interruption can lose commits or damage the file */
+	CDB_WRITE_NOSYNC = 1 /* no journal and no flush; an interruption can lose commits or damage the file */
 };
 
 /* A scan's flags. */
@@ -153,7 +153,7 @@ typedef struct cdb_config
 	bool readonly;        /* the file must exist, and every write is refused with DD_ACCESS_DENIED */
 } cdb_config;
 
-/* The bytes a store's block needs: the handle, its page cache and its scratch pages. */
+/* The bytes a store's block needs: the handle, its page cache and two pages of its own. */
 size_t cdb_db_size(const cdb_config* config);
 
 /* Opens config's file as a store in block - at least cdb_db_size bytes, aligned to 8 - which must outlive it. A
@@ -271,20 +271,19 @@ dd_status cdb_batch_put(cdb_batch* batch, uint64_t symbol, uint64_t time, uint32
 dd_status cdb_batch_del(cdb_batch* batch, uint64_t symbol, uint64_t time, uint32_t seq);
 
 /* Queues user metadata - the ingest position: an exchange sequence, a Kafka offset - written in the same transaction
-   as the data on successful commit. Do not trust this cursor after an interrupted commit. key is 1 to
-   CDB_MAX_META_KEY bytes; value replaces the key's,
-   and an empty value erases it. The encoded set must fit CDB_META_CAPACITY bytes, which cdb_write enforces with
-   DD_LIMIT. */
+   as the data, so after an interrupted commit it matches the records the store holds, unless CDB_WRITE_NOSYNC was used.
+   key is 1 to CDB_MAX_META_KEY bytes; value replaces the key's, and an empty value erases it. The encoded set must fit
+   CDB_META_CAPACITY bytes, which cdb_write enforces with DD_LIMIT. */
 dd_status cdb_batch_put_meta(cdb_batch* batch, dd_string key, dd_view_u8 value);
 
 /* Commits batch under the exclusive lock. A pre-commit rejection (e.g. duplicate key, wrong fixed width or an
-   exhausted cache) leaves the committed state unchanged. A crash or I/O failure during commit can leave partial
-   changes or damage: format v7 modifies existing pages in place. Recover from a trusted backup or rebuild from the
-   source of record before resuming ingest. CDB_WRITE_NOSYNC skips both flushes and widens that risk until a sync.
+   exhausted cache) leaves the committed state unchanged. After a crash or I/O failure during the commit the store holds
+   the commit before or this one, whole; when the call failed, cdb_txn_id says which. With CDB_WRITE_NOSYNC, an
+   interruption before the next cdb_sync can lose commits or damage the file.
    A batch with nothing in it is DD_OK and writes nothing. */
 dd_status cdb_write(cdb_db* db, cdb_batch* batch, uint32_t flags, dd_error* error);
 
-/* Flushes completed writes under the exclusive lock. Does not repair or make an interrupted commit atomic. */
+/* Flushes completed writes under the exclusive lock. Repairs nothing. */
 dd_status cdb_sync(cdb_db* db, dd_error* error);
 
 /* A key cdb_batch_put_meta wrote: its value into value and its length into *len. DD_NOT_FOUND when absent;
@@ -350,8 +349,12 @@ bool cdb_iter_next(cdb_iter* it, cdb_record* out);
    count only means the chunk ran out: call again until it returns 0. The values stay valid until the next call. */
 size_t cdb_iter_next_batch(cdb_iter* it, cdb_record_slice out);
 
-/* Moves a single-symbol iterator to (time, seq), resuming there in its direction and dropping what it buffered. It
-   starts a new walk, so it clears the iterator's status. DD_INVALID_ARGUMENT for a merged scan. */
+/* Moves a single-symbol iterator to (time, seq), resuming there in its direction and dropping what it buffered. A target
+   before the range's start in that direction resumes at the start instead - (time_lo, 0) going forward, and
+   (time_hi, UINT32_MAX) in reverse - so the walk never yields a record outside [time_lo, time_hi]; a target past the far
+   end yields nothing. It starts a new walk, so it clears the iterator's status, including a failure the last walk ended
+   with; a seek that fails (the lock, or a page as the walk finds its start) leaves the new walk ended, with
+   cdb_iter_status saying why. DD_INVALID_ARGUMENT for a merged scan, which is left as it was. */
 dd_status cdb_iter_seek(cdb_iter* it, uint64_t time, uint32_t seq, dd_error* error);
 
 /* Why the walk stopped: DD_OK while the range is unfinished or really ended; otherwise the page that failed its
@@ -429,8 +432,9 @@ dd_status cdb_backup(cdb_db* db, dd_string path, dd_error* error);
 
 /* ---- Integrity and statistics ------------------------------------------------------------------------------- */
 
-/* What cdb_verify found walking the whole file - every symbol's leaf chain, ordering, value extents, counters, index
-   levels and the free list. */
+/* What cdb_verify found walking the whole file - every symbol's directory slot, leaf chain, ordering, value extents
+   (in range and not overlapping), counters, the index in step with the leaf chain, and the free list - and that every
+   data page has exactly one owner. */
 typedef struct cdb_verify_report
 {
 	uint64_t symbols;
@@ -441,7 +445,8 @@ typedef struct cdb_verify_report
 	char first_error[192]; /* the first problem, NUL-terminated; empty when there is none */
 } cdb_verify_report;
 
-/* Checks the file is sound, writing *out: DD_OK when it is, DD_MALFORMED when errors is not 0. Ordinary reads already
+/* Checks the file is sound, writing *out: DD_OK when it is, DD_MALFORMED when errors is not 0, and DD_LIMIT when pinned
+   or dirty cache slots leave none free to map the file's pages - it never passes unchecked. Ordinary reads already
    refuse a page that fails its checksum; this answers "is the file trustworthy?" before a training run or an archive. */
 dd_status cdb_verify(cdb_db* db, cdb_verify_report* out, dd_error* error);
 

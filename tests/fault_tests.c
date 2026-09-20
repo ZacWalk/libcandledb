@@ -3,15 +3,8 @@
 
 #include "cdb_test.h"
 
-/* KNOWN GAP - an aborted commit is not atomic on disk.
-
-   The commit writes modified pre-existing pages in place before the meta flip (docs/design.md), so once more than one
-   page of a commit is written, an abort has already published part of the batch: failing write 2 leaves the file
-   reporting the new record count with the old leaf chain, which cdb_verify calls damaged. A power cut at that instant
-   does the same. Closing it needs an undo or redo log, a change of format (docs/design.md#what-v7-cannot-recover).
-
-   So this asserts what the engine guarantees today: the call reports the failure, the handle stays usable, and the
-   file still opens. Only the fault that lands before any write has reached the file is asserted to be atomic. */
+/* A write that fails anywhere in a commit undoes all of it: the call reports it, and the handle and the file have the
+   last commit, whole. */
 static void io_write_failure_unwinds(dd_test* t)
 {
 	enum
@@ -34,6 +27,7 @@ static void io_write_failure_unwinds(dd_test* t)
 	{
 		cdb_fixture f;
 		cdb_diagnostic d;
+		cdb_verify_report report;
 		dd_status s;
 		bool fired;
 		uint64_t count = 0;
@@ -48,7 +42,6 @@ static void io_write_failure_unwinds(dd_test* t)
 		cdb_mem_fs_fault(&f.fs, CDB_MEM_NONE, 0);
 		if (!fired)
 		{
-			cdb_verify_report report;
 			DD_EXPECT_OK(t, s);
 			DD_EXPECT_OK(t, cdb_count(f.db, 31, &count, NULL));
 			DD_EXPECT_EQ_U64(t, SEED + EXTRA, count);
@@ -65,18 +58,14 @@ static void io_write_failure_unwinds(dd_test* t)
 		cdb_db_last_error(f.db, &d);
 		DD_EXPECT_STATUS(t, DD_IO, d.error.status);
 		DD_EXPECT_EQ_U64(t, 5, d.os_error);
-		/* The handle still answers rather than wedging or crashing, and lets go of its lock. */
+		/* The handle still answers, as if the batch had never been, and lets go of its lock. */
 		DD_EXPECT_OK(t, cdb_count(f.db, 31, &count, NULL));
+		DD_EXPECT_EQ_U64(t, SEED, count);
+		DD_EXPECT_OK(t, cdb_verify(f.db, &report, NULL));
 		DD_EXPECT_EQ_U64(t, 0, cdb_mem_fs_locks_held(&f.fs, cdb_test_db));
 		cdb_test_close(t, f.db);
 		f.db = NULL;
-		/* The file still opens from scratch; failing before anything reached it is atomic. */
-		count = cdb_test_disk_count(t, &f.fs, cdb_test_db, 31);
-		DD_EXPECT(t, count != UINT64_MAX);
-		if (n == 1)
-		{
-			DD_EXPECT_EQ_U64(t, SEED, count);
-		}
+		DD_EXPECT_EQ_U64(t, SEED, cdb_test_disk_count(t, &f.fs, cdb_test_db, 31));
 		cdb_fixture_close(t, &f);
 	}
 	DD_EXPECT(t, n <= 200); /* the batch got through */
@@ -89,21 +78,25 @@ static void io_fsync_failure_is_reported(dd_test* t)
 	cdb_fixture f;
 	cdb_verify_report report;
 	uint64_t count = 0;
-	/* Failing the data pages' barrier: the meta page is never touched, so the transaction is not published. (The
-	   page writes have already landed: the KNOWN GAP above.) */
-	if (!cdb_fixture_open(t, &f, 0) || !DD_EXPECT_OK(t, cdb_test_seed(t, f.db, 32, 0, 2000)))
+	uint64_t n;
+	/* Failing the journal's barrier, or the data pages': no meta is written, and the pages are put back. */
+	for (n = 1; n <= 2; ++n)
 	{
+		if (!cdb_fixture_open(t, &f, 0) || !DD_EXPECT_OK(t, cdb_test_seed(t, f.db, 32, 0, 2000)))
+		{
+			cdb_fixture_close(t, &f);
+			return;
+		}
+		cdb_mem_fs_fault(&f.fs, CDB_MEM_FLUSH, n);
+		DD_EXPECT_STATUS(t, DD_IO, cdb_test_seed(t, f.db, 32, 2000, 3000));
+		DD_EXPECT(t, f.fs.fault_fired);
+		cdb_mem_fs_fault(&f.fs, CDB_MEM_NONE, 0);
+		DD_EXPECT_OK(t, cdb_verify(f.db, &report, NULL));
+		cdb_test_close(t, f.db);
+		f.db = NULL;
+		DD_EXPECT_EQ_U64(t, 2000, cdb_test_disk_count(t, &f.fs, cdb_test_db, 32));
 		cdb_fixture_close(t, &f);
-		return;
 	}
-	cdb_mem_fs_fault(&f.fs, CDB_MEM_FLUSH, 1);
-	DD_EXPECT_STATUS(t, DD_IO, cdb_test_seed(t, f.db, 32, 2000, 3000));
-	DD_EXPECT(t, f.fs.fault_fired);
-	cdb_mem_fs_fault(&f.fs, CDB_MEM_NONE, 0);
-	cdb_test_close(t, f.db);
-	f.db = NULL;
-	DD_EXPECT(t, cdb_test_disk_count(t, &f.fs, cdb_test_db, 32) != UINT64_MAX);
-	cdb_fixture_close(t, &f);
 	/* Failing the meta page's barrier is the ambiguous case: the commit may or may not be durable. Either answer
 	   will do; a third will not. */
 	if (!cdb_fixture_open(t, &f, 0) || !DD_EXPECT_OK(t, cdb_test_seed(t, f.db, 32, 0, 2000)))
@@ -111,7 +104,7 @@ static void io_fsync_failure_is_reported(dd_test* t)
 		cdb_fixture_close(t, &f);
 		return;
 	}
-	cdb_mem_fs_fault(&f.fs, CDB_MEM_FLUSH, 2);
+	cdb_mem_fs_fault(&f.fs, CDB_MEM_FLUSH, 3);
 	(void)cdb_test_seed(t, f.db, 32, 2000, 3000);
 	DD_EXPECT(t, f.fs.fault_fired);
 	cdb_mem_fs_fault(&f.fs, CDB_MEM_NONE, 0);
@@ -287,6 +280,58 @@ static void merged_scan_stops_at_read_failure(dd_test* t)
 	cdb_fixture_close(t, &f);
 }
 
+/* A seek starts a new walk: a read failure that ended the last one is cleared, and the new walk gives every record
+   from its start with cdb_iter_status DD_OK - never records under a failed status. */
+static void seek_clears_read_failure(dd_test* t)
+{
+	enum
+	{
+		RECORDS = 10000
+	};
+	cdb_fixture f;
+	cdb_iter* it;
+	cdb_record record;
+	uint64_t seen = 0;
+	if (!cdb_fixture_open(t, &f, CDB_MIN_CACHE_PAGES))
+	{
+		return;
+	}
+	if (!DD_EXPECT_OK(t, cdb_test_seed(t, f.db, 37, 0, RECORDS)))
+	{
+		cdb_fixture_close(t, &f);
+		return;
+	}
+	if (cdb_fixture_reopen(t, &f, CDB_MIN_CACHE_PAGES, false))
+	{
+		it = cdb_test_scan(t, f.db, 37, 0, UINT64_MAX, 0);
+		if (it != NULL)
+		{
+			cdb_mem_fs_fault(&f.fs, CDB_MEM_READ, 1);
+			while (seen < RECORDS && cdb_iter_next(it, &record))
+			{
+				seen += 1;
+			}
+			DD_EXPECT(t, f.fs.fault_fired);
+			DD_EXPECT(t, seen < RECORDS);
+			DD_EXPECT_STATUS(t, DD_IO, cdb_iter_status(it, NULL));
+			cdb_mem_fs_fault(&f.fs, CDB_MEM_NONE, 0);
+			DD_EXPECT_OK(t, cdb_iter_seek(it, 0, 0, NULL));
+			DD_EXPECT_OK(t, cdb_iter_status(it, NULL));
+			seen = 0;
+			while (cdb_iter_next(it, &record))
+			{
+				DD_EXPECT_EQ_U64(t, seen, record.time);
+				seen += 1;
+			}
+			DD_EXPECT_EQ_U64(t, RECORDS, seen);
+			DD_EXPECT_OK(t, cdb_iter_status(it, NULL));
+			cdb_test_iter_free(t, it);
+		}
+		DD_EXPECT_EQ_U64(t, 0, cdb_mem_fs_locks_held(&f.fs, cdb_test_db));
+	}
+	cdb_fixture_close(t, &f);
+}
+
 static void truncate_read_failure_rolls_back(dd_test* t)
 {
 	enum
@@ -296,6 +341,7 @@ static void truncate_read_failure_rolls_back(dd_test* t)
 	};
 	static const uint8_t value[CDB_PAGE_SIZE / 2] = {1};
 	cdb_fixture f;
+	cdb_verify_report report;
 	cdb_batch* b;
 	uint64_t time;
 	uint64_t n;
@@ -324,7 +370,6 @@ static void truncate_read_failure_rolls_back(dd_test* t)
 	for (n = 1; n <= 128; ++n)
 	{
 		uint64_t count = 0;
-		uint64_t writes = f.fs.writes;
 		dd_status s;
 		bool fired;
 		if (!cdb_fixture_reopen(t, &f, CDB_MIN_CACHE_PAGES, false))
@@ -347,9 +392,10 @@ static void truncate_read_failure_rolls_back(dd_test* t)
 		{
 			break;
 		}
-		DD_EXPECT_EQ_U64(t, writes, f.fs.writes);
 		DD_EXPECT_OK(t, cdb_count(f.db, 37, &count, NULL));
 		DD_EXPECT_EQ_U64(t, RECORDS, count);
+		DD_EXPECT_OK(t, cdb_verify(f.db, &report, NULL));
+		DD_EXPECT_EQ_U64(t, RECORDS, cdb_test_disk_count(t, &f.fs, cdb_test_db, 37));
 	}
 	DD_EXPECT(t, n <= 128);
 	cdb_fixture_close(t, &f);
@@ -402,6 +448,7 @@ static const dd_test_case cases[] = {
 	{"io_fsync_failure_is_reported", io_fsync_failure_is_reported},
 	{"io_read_failure_is_reported", io_read_failure_is_reported},
 	{"merged_scan_stops_at_read_failure", merged_scan_stops_at_read_failure},
+	{"seek_clears_read_failure", seek_clears_read_failure},
 	{"truncate_read_failure_rolls_back", truncate_read_failure_rolls_back},
 	{"lock_failure_is_reported", lock_failure_is_reported},
 };

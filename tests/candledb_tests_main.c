@@ -7,7 +7,8 @@
 static const dd_test_suite* const suites[] = {&cdb_basic_suite,     &cdb_retention_suite, &cdb_spill_suite,
                                               &cdb_keys_suite,      &cdb_scan_suite,      &cdb_fixed_suite,
                                               &cdb_integrity_suite, &cdb_api_suite,       &cdb_fault_suite,
-                                              &cdb_memory_suite,    &cdb_host_suite,      &cdb_os_suite};
+                                              &cdb_crash_suite,     &cdb_memory_suite,    &cdb_host_suite,
+                                              &cdb_os_suite};
 
 enum
 {
