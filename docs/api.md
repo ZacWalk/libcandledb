@@ -1,196 +1,128 @@
 # libcandledb API
 
-Every public function, grouped by what it is for. The doc comment above each
-declaration in [src/candledb.h](../src/candledb.h) is its contract; how the
-calls work inside is in [design.md](design.md).
+The public calls, grouped by what they are for. The comment above each declaration in
+[include/candledb.h](../include/candledb.h), and in [include/candledb_os.h](../include/candledb_os.h) for the
+operating system's host, is its contract, beside its exact signature; how the calls work inside is in
+[design.md](design.md). The types they share - `dd_status`, `dd_error`, `dd_string`, views and slices,
+`dd_allocator`, `dd_file_reader` and `dd_file_writer` - are dd.h's ([include/dd.h](../include/dd.h)).
 
-## Functions
+## The calls
 
-```c
-/* open / close */
-CandleDB_Status candledb_open (CandleDB** out, const char* path,
-                               uint32_t cache_pages_64k, uint32_t flags);
-/* extensible form: struct_size = sizeof(CandleDB_Options), the rest zeroed */
-CandleDB_Status candledb_open_ex(CandleDB** out, const char* path,
-                                 const CandleDB_Options* opts);
-void            candledb_close(CandleDB* db);
-/* MAJOR*10000 + MINOR*100 + PATCH, and the on-disk format version (7) */
-uint32_t        candledb_version       (void);
-uint32_t        candledb_format_version(void);
+- **The host:** a `cdb_host` is the table the caller fills: `open`, `close`, `lock`, `unlock`, `publish`, `os_error`
+  and `sleep_ms`, and their `ctx`; `publish` and `os_error` may be null. `open` fills a `cdb_file` - a reader, a writer
+  and the host's handle - in a `cdb_open_mode`: `CDB_OPEN_READ`, `CDB_OPEN_WRITE` or `CDB_OPEN_STAGE`.
+- **The operating system's host**, the `candledb_os` target: `cdb_os_host` makes a `cdb_host` over a `cdb_os`, whose
+  allocator gives each open file its state; `cdb_os_remove` removes a file.
+- **The store:** `cdb_db_size`, `cdb_db_init`, `cdb_db_create`, `cdb_db_close` and `cdb_db_destroy`, over a
+  `cdb_config` (its host, path, cache pages and `readonly`); `cdb_version` and `cdb_format_version`;
+  `cdb_db_last_error`, the last failure as a `cdb_diagnostic`, with its page and the system's code.
+- **Lookups:** `cdb_get` for an exact `(symbol, time, seq)`; `cdb_get_le`, as of a time, the latest record at or
+  before it; `cdb_get_ge`, the earliest at or after it. Each copies the value into the caller's slice, and the key and
+  length into a `cdb_found`.
+- **Fixed-width symbols:** `cdb_symbol_define` gives a symbol one record size before it has records;
+  `cdb_read_range` copies a range's values out as one packed array.
+- **Batches:** `cdb_batch_size`, `cdb_batch_init`, `cdb_batch_create` and `cdb_batch_destroy`, over a
+  `cdb_batch_config`; `cdb_batch_put`, `cdb_batch_del` and `cdb_batch_put_meta` queue; `cdb_batch_count` counts the
+  puts and deletes; `cdb_batch_clear` empties a batch and keeps its growth, and `cdb_batch_free` gives the growth back.
+- **Writes:** `cdb_write` commits a batch in one transaction; `cdb_sync` flushes; `cdb_get_meta` reads a metadata
+  key back.
+- **Scans:** `cdb_iter_size`, `cdb_iter_init` and `cdb_iter_create` start a `cdb_scan`; `cdb_iter_next` gives one
+  `cdb_record`, and `cdb_iter_next_batch` fills a `cdb_record_slice`; `cdb_iter_seek` moves a single-symbol scan;
+  `cdb_iter_status` says why a scan stopped; `cdb_iter_close` and `cdb_iter_destroy` end it.
+- **Polling:** `cdb_max_time`, `cdb_min_time` and `cdb_count`, or all three with the leaf count and record size in
+  the `cdb_symbol_info` of `cdb_symbol_info_get`; `cdb_max_times` for a watchlist under one lock; `cdb_txn_id`, the
+  commit counter, and `cdb_wait_for_txn`, which waits for it to move; `cdb_list_symbols`; `cdb_prefetch`, which warms
+  the cache for a range.
+- **Retention and copies:** `cdb_truncate_before`, `cdb_delete_range` and `cdb_symbol_drop`, each one transaction;
+  `cdb_backup`, which copies the committed file to a new path.
+- **Integrity:** `cdb_verify` walks the whole file into a `cdb_verify_report`; `cdb_stats_get` fills a `cdb_stats`
+  with this handle's counters.
 
-/* point lookup */
-CandleDB_Status candledb_get    (CandleDB* db, uint64_t symbol, uint64_t time,
-                                 void** value_out, size_t* len_out);
-CandleDB_Status candledb_get_seq(CandleDB* db, uint64_t symbol, uint64_t time,
-                                 uint32_t seq,
-                                 void** value_out, size_t* len_out);
-/* as-of: latest record at or before `time`; get_ge is the mirror image */
-CandleDB_Status candledb_get_le (CandleDB* db, uint64_t symbol, uint64_t time,
-                                 uint64_t* time_out, uint32_t* seq_out,
-                                 void** value_out, size_t* len_out);
-CandleDB_Status candledb_get_ge (CandleDB* db, uint64_t symbol, uint64_t time,
-                                 uint64_t* time_out, uint32_t* seq_out,
-                                 void** value_out, size_t* len_out);
-void            candledb_free   (void* ptr);
+## Statuses, results and flags
 
-/* atomic batch */
-CandleDB_Batch* candledb_batch_create (void);
-void            candledb_batch_destroy(CandleDB_Batch* b);
-void            candledb_batch_clear  (CandleDB_Batch* b);
-size_t          candledb_batch_count  (const CandleDB_Batch* b);
-CandleDB_Status candledb_batch_put    (CandleDB_Batch* b,
-                                       uint64_t symbol, uint64_t time,
-                                       const void* value, size_t len);
-CandleDB_Status candledb_batch_put_seq(CandleDB_Batch* b,
-                                       uint64_t symbol, uint64_t time,
-                                       uint32_t seq,
-                                       const void* value, size_t len);
-/* CANDLEDB_PUT_OVERWRITE replaces instead of rejecting (restatements,
-   busted trades, idempotent replay) */
-CandleDB_Status candledb_batch_put_ex (CandleDB_Batch* b,
-                                       uint64_t symbol, uint64_t time,
-                                       uint32_t seq,
-                                       const void* value, size_t len,
-                                       uint32_t flags);
-CandleDB_Status candledb_batch_del    (CandleDB_Batch* b, uint64_t symbol,
-                                       uint64_t time, uint32_t seq);
-/* ingest cursor, committed in the same transaction as the data */
-CandleDB_Status candledb_batch_put_meta(CandleDB_Batch* b, const char* key,
-                                        const void* value, size_t len);
-CandleDB_Status candledb_get_meta      (CandleDB* db, const char* key,
-                                        void** value_out, size_t* len_out);
-CandleDB_Status candledb_write        (CandleDB* db, CandleDB_Batch* b);
-/* CANDLEDB_WRITE_NOSYNC: ordered and atomic, durable to the OS not the platter */
-CandleDB_Status candledb_write_ex     (CandleDB* db, CandleDB_Batch* b,
-                                       uint32_t flags);
+**Statuses** are dd.h's ([the statuses](../../dd/docs/dd-h.md#the-statuses)). Those a caller meets:
 
-/* range scan */
-CandleDB_Iter*  candledb_scan         (CandleDB* db, uint64_t symbol,
-                                       uint64_t time_lo, uint64_t time_hi);
-/* CANDLEDB_SCAN_NONBLOCKING: drop the reader lock between chunks so a long
-   scan never stalls the ingester (read-committed instead of stable)
-   CANDLEDB_SCAN_REVERSE: newest to oldest, for "the last N ticks" */
-CandleDB_Iter*  candledb_scan_ex      (CandleDB* db, uint64_t symbol,
-                                       uint64_t time_lo, uint64_t time_hi,
-                                       uint32_t flags);
-bool            candledb_iter_next    (CandleDB_Iter* it, uint64_t* time_out,
-                                       const void** value_out, size_t* len_out);
-bool            candledb_iter_next_seq(CandleDB_Iter* it, uint64_t* time_out,
-                                       uint32_t* seq_out,
-                                       const void** value_out, size_t* len_out);
-/* bulk form for replay loops */
-size_t          candledb_iter_next_batch(CandleDB_Iter* it,
-                                         CandleDB_Rec* out, size_t max);
-/* why iteration stopped: OK = end of range, else the page/I-O error */
-CandleDB_Status candledb_iter_status  (const CandleDB_Iter* it);
-void            candledb_iter_close   (CandleDB_Iter* it);
-CandleDB_Status candledb_iter_seek    (CandleDB_Iter* it, uint64_t time,
-                                       uint32_t seq);
+| Status | When |
+| --- | --- |
+| `DD_NOT_FOUND` | no such record, metadata key or symbol; a missing file, opened read-only or removed |
+| `DD_EXISTS` | a key put twice, or already stored, without `CDB_PUT_OVERWRITE`; a backup's destination |
+| `DD_INVALID_ARGUMENT` | a null, a reversed range, a malformed scan, a value too long or not its symbol's width |
+| `DD_TOO_SMALL` | a buffer too short, with the length or count it needs written; a block too small or unaligned |
+| `DD_TOO_LARGE` | a cache, batch, scan or staging path too large to size; a file offset beyond `INT64_MAX` |
+| `DD_LIMIT` | a budget spent: a batch's block, the metadata, the directory, the page ids, the cache, the disk |
+| `DD_ACCESS_DENIED` | a write to a read-only store; an exclusive call under this handle's blocking scan; the system |
+| `DD_MALFORMED` | a page that fails its checksum or a check; a file that is not a store of this format |
+| `DD_IO` | the host's read, write, flush or lock failed |
+| `DD_NO_MEMORY` | an allocator refused |
+| `DD_UNSUPPORTED` | a backup through a host without `publish`, or to a staged file it cannot write |
+| `DD_TIMEOUT` | `cdb_wait_for_txn` saw no commit in time |
+| `DD_IS_DIRECTORY` | a path that names a folder, on POSIX |
 
-/* merged replay: several symbols as one time-ordered stream */
-CandleDB_Iter*  candledb_scan_multi     (CandleDB* db,
-                                         const uint64_t* symbols, size_t count,
-                                         uint64_t time_lo, uint64_t time_hi,
-                                         uint32_t flags);
-bool            candledb_iter_next_multi(CandleDB_Iter* it, uint64_t* symbol_out,
-                                         uint64_t* time_out, uint32_t* seq_out,
-                                         const void** value_out, size_t* len_out);
+**Results** go into the caller's memory: a value into a `dd_slice_u8`, with a `cdb_found` giving its key and length;
+`cdb_read_range`'s records and `cdb_list_symbols`'s ids into the caller's slice, which counts them when it is empty. A
+scan's `cdb_record`s point into the iterator's block until its next call. The store, a batch and an iterator are each
+one block ([memory](../../dd/docs/memory.md#instances-one-block)): `_size` says how large, `_init` lays it out in the
+caller's memory, and `_create` and `_destroy` take it from an allocator and give it back.
 
-/* hot polling helpers (single cached page read each) */
-CandleDB_Status candledb_max_time(CandleDB* db, uint64_t symbol, uint64_t* out);
-CandleDB_Status candledb_min_time(CandleDB* db, uint64_t symbol, uint64_t* out);
-CandleDB_Status candledb_count   (CandleDB* db, uint64_t symbol, uint64_t* out);
-/* all of the above in one lock acquisition */
-CandleDB_Status candledb_symbol_info(CandleDB* db, uint64_t symbol,
-                                     CandleDB_SymbolInfo* out);
-/* whole watchlist in one lock acquisition */
-CandleDB_Status candledb_max_times  (CandleDB* db, const uint64_t* symbols,
-                                     uint64_t* times_out, size_t count);
-/* global change token: skip all per-symbol work when nothing committed */
-CandleDB_Status candledb_txn_id     (CandleDB* db, uint64_t* out);
-CandleDB_Status candledb_list_symbols(CandleDB* db, uint64_t* out, size_t cap,
-                                      size_t* count_out);
+**Flags:** `CDB_PUT_OVERWRITE` for `cdb_batch_put`; `CDB_WRITE_NOSYNC` for `cdb_write`; `CDB_SCAN_NONBLOCKING`,
+`CDB_SCAN_REVERSE` and `CDB_SCAN_MERGE` in a `cdb_scan`. `cdb_config.readonly` opens a store read-only. The limits -
+`CDB_MAX_VALUE`, `CDB_MAX_RECORD_SIZE`, `CDB_MAX_META_KEY`, `CDB_META_CAPACITY` and `CDB_MIN_CACHE_PAGES` - are in the
+header's first enum.
 
-/* retention and corrections */
-CandleDB_Status candledb_truncate_before(CandleDB* db, uint64_t symbol,
-                                         uint64_t time_exclusive);
-CandleDB_Status candledb_delete_range   (CandleDB* db, uint64_t symbol,
-                                         uint64_t time_lo, uint64_t time_hi);
-CandleDB_Status candledb_symbol_drop    (CandleDB* db, uint64_t symbol);
+## Behaviour worth knowing
 
-/* fixed-width symbols: columnar leaves, one memcpy per leaf on read */
-CandleDB_Status candledb_symbol_define(CandleDB* db, uint64_t symbol,
-                                       uint32_t record_size);
-CandleDB_Status candledb_read_range   (CandleDB* db, uint64_t symbol,
-                                       uint64_t time_lo, uint64_t time_hi,
-                                       void* dst, size_t dst_records,
-                                       size_t* count_out);
+- **Keys are unique.** A put of a `(symbol, time, seq)` already stored, or put twice in one batch, fails the whole
+  write with `DD_EXISTS`; `CDB_PUT_OVERWRITE` replaces instead, for corrections and idempotent replay. Events that
+  share a timestamp take distinct seqs; a series unique per timestamp, such as bars, uses 0.
+- **A batch applies in key order.** `cdb_write` sorts the entries by `(symbol, time, seq)`, metadata after the data,
+  and entries on one key apply in the order added, so the last overwrite wins. Deleting a key that is not there is not
+  an error. `cdb_write` does not clear the batch: call `cdb_batch_clear` before reusing it.
+- **A batch's memory:** with no allocator in its config, a batch holds what its block holds and refuses more with
+  `DD_LIMIT`; with one, it grows through it. The batch calls take no `dd_error`: their status is the whole answer.
+- **Values are copied or borrowed.** A lookup copies into the caller's buffer, and `DD_TOO_SMALL` gives the length it
+  needs. A scan's record points into the iterator's block until the next call on it.
+- **A blocking scan holds the shared lock** until `cdb_iter_close`, so writers wait for it, and an exclusive call on
+  the same handle (a write, `cdb_sync`, a retention call) fails with `DD_ACCESS_DENIED` rather than wait on itself;
+  reads on that handle share the lock. `CDB_SCAN_NONBLOCKING` drops it between chunks: read-committed, not a stable
+  view ([scans](design.md#scans)).
+- **A scan that cannot start fails; one that cannot go on stops.** `cdb_iter_init` refuses a reversed range, a scan
+  without `CDB_SCAN_MERGE` that does not list one symbol, and `CDB_SCAN_REVERSE` with `CDB_SCAN_MERGE`; it fails for
+  a block too small, or when the lock or the meta pages fail. A page that fails after that stops the walk: when
+  `cdb_iter_next` returns false, `cdb_iter_status` says whether the range ended (`DD_OK`) or what failed. An empty
+  range, or a symbol never written, is an iterator that yields nothing. A merged scan does not filter duplicate
+  symbols.
+- **Open** loads the file under the shared lock when read-only, the exclusive one when writable, and keeps no lock.
+  A writable open formats a missing or empty file, or one an interrupted format left; any other file it does not
+  recognise is `DD_MALFORMED` and unchanged, as is a file shorter than its committed extent. Open is not a full check:
+  `cdb_verify` is.
+- **Every read rereads the meta pages.** Each call takes the shared lock and reads both meta pages from the file, so
+  it sees the latest commit; the polling calls then read the directory and the symbol's root page through the cache,
+  and `cdb_txn_id` reads nothing more.
+- **`cdb_wait_for_txn`** polls with a backoff through the host's `sleep_ms`; its timeout counts the sleeps it asked
+  for, not the time that passed.
+- **`cdb_prefetch` is a hint:** a page it cannot read ends it, and it still returns `DD_OK`.
+- **`cdb_backup`** copies the committed pages under the shared lock into a file staged beside the destination,
+  flushes it, releases the lock, and publishes it only at a new path: `DD_EXISTS`, with nothing changed, when anything
+  is there, the source included. It neither verifies nor repairs the source. A host without `publish` has no backups;
+  one with it opens `CDB_OPEN_STAGE` as a private file, publishes without replacing, and removes leftover staging in
+  `close` ([the host](design.md#the-host)).
+- **A commit is not crash-atomic.** A failure before the commit starts, such as a duplicate key, a wrong width or a
+  full cache, leaves the committed state unchanged. A crash or I/O failure during it can leave partial changes:
+  restore a trusted backup or rebuild from the source of record before trusting the data or the ingest cursor again
+  ([what a reader may see](design.md#durability-and-crash-safety)). `CDB_WRITE_NOSYNC` skips both flushes, and widens
+  that risk until a `cdb_sync`.
+- **Close every iterator before its store:** an iterator borrows the `cdb_db`, a blocking one holds its lock, and
+  closing the store does not look for them.
+- **One thread at a time** on a `cdb_db`; any number of handles, in one process or several, share a file through the
+  host's lock ([threads](design.md#threads)).
 
-/* operations */
-CandleDB_Status candledb_wait_for_txn(CandleDB* db, uint64_t last_seen,
-                                      uint32_t timeout_ms, uint64_t* out);
-CandleDB_Status candledb_prefetch    (CandleDB* db, uint64_t symbol,
-                                      uint64_t time_lo, uint64_t time_hi);
-CandleDB_Status candledb_backup      (CandleDB* db, const char* dest_path);
-CandleDB_Status candledb_sync        (CandleDB* db);
+## Where this lives
 
-/* diagnostics */
-const char* candledb_strerror  (CandleDB_Status status);
-void        candledb_last_error(CandleDB* db, CandleDB_Error* out);
-void        candledb_stats     (CandleDB* db, CandleDB_Stats* out);
-/* full structural check: leaf chains, ordering, counters, index, free list */
-CandleDB_Status candledb_verify (CandleDB* db, CandleDB_VerifyReport* out);
-```
-
-## Return codes and flags
-
-**Return codes:** `CANDLEDB_OK` (0), `CANDLEDB_NOT_FOUND` (-1),
-`CANDLEDB_ERROR` (-2), `CANDLEDB_FULL` (-3), `CANDLEDB_CORRUPT` (-4),
-`CANDLEDB_INVAL` (-5).
-
-**Open flags:** `CANDLEDB_OPEN_READONLY`.
-
-## Semantics worth noting
-
-- `(symbol, time, seq)` is unique. Inserting the same triple twice
-  is rejected with `CANDLEDB_INVAL`; the entire offending batch is rolled
-  back atomically. `candledb_batch_put` / `candledb_get` imply `seq = 0`.
-  Use `candledb_batch_put_ex` with `CANDLEDB_PUT_OVERWRITE` for
-  corrections and for idempotent replay after an ambiguous crash.
-- Deleting a key that is not present is a no-op, not an error.
-- Entries in one batch that touch the same key apply in submission
-  order, so with `CANDLEDB_PUT_OVERWRITE` the last one wins.
-- `candledb_batch_put` accepts entries in any order. The engine sorts
-  them by `(symbol, time, seq)` before applying.
-- `candledb_write` does not clear the batch — call `candledb_batch_clear`
-  before reusing it.
-- The pointer returned in `*value_out` from `candledb_iter_next` is owned
-  by the iterator and is valid only until the next `iter_next` /
-  `iter_close` call. `candledb_get` returns a `malloc`'d buffer that the
-  caller must release with `candledb_free`.
-- `candledb_scan` holds the shared reader lock for the iterator's whole
-  lifetime, so it blocks writers until closed — use it only for short
-  scans. `candledb_scan_ex` with `CANDLEDB_SCAN_NONBLOCKING` releases the
-  lock between chunks; the scan is then read-committed rather than a
-  stable snapshot.
-- An iterator that hits a page it cannot read (failed checksum, I/O
-  error) stops there, so after `candledb_iter_next` returns false check
-  `candledb_iter_status`: `CANDLEDB_OK` means the range really ended.
-- A scan returns NULL only when it cannot start, and `candledb_last_error`
-  says why: `CANDLEDB_INVAL` for a reversed range (`time_lo > time_hi`),
-  refused as `read_range` and `delete_range` refuse it, otherwise the
-  lock, meta page or allocation failure. A range with no records is an
-  empty iterator, not NULL.
-- Paths are UTF-8 on every platform. Opening an existing file that is not
-  a libcandledb database (too short, or no valid meta page) returns
-  `CANDLEDB_CORRUPT` and leaves it untouched; only a missing or empty file
-  is formatted. `candledb_backup` refuses the database's own file.
-- Maximum value length is 65000 bytes (a value must fit in a leaf with
-  room for at least its own slot directory entry).
-- Close every iterator before the handle it came from. An iterator
-  borrows the `CandleDB*` and holds a file lock; the library does not
-  track open iterators, so closing the handle first is undefined
-  behavior.
-- A `CandleDB*` handle is not thread-safe; use one handle per thread.
-  Multiple handles and multiple processes on the same file are safe.
-
+- [include/candledb.h](../include/candledb.h): every call's contract, and the constants, flags and types.
+- [include/candledb_os.h](../include/candledb_os.h): `cdb_os`, `cdb_os_host` and `cdb_os_remove`.
+- [src/candledb.c](../src/candledb.c): each public call checks its arguments and runs a static worker, such as
+  `batch_write` for `cdb_write`, `iter_start` for a scan and `backup`; `note` records a failure, and `finish` copies it
+  into the caller's `dd_error`. `file_lock` refuses an exclusive call under a blocking scan, and `write_begin` a write
+  to a read-only store.
+- [src/cdb_os_win.c](../src/cdb_os_win.c) and [src/cdb_os_posix.c](../src/cdb_os_posix.c): the operating system's
+  host; `os_status` maps the system's errors to statuses.

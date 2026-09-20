@@ -2,27 +2,24 @@ cmake_minimum_required(VERSION 3.21)
 
 project(candledb LANGUAGES C)
 
-# A single-file, embeddable time-series store for financial market data: src/candledb.c and its header src/candledb.h
-# are the whole of it, over the C library and the OS file APIs. It builds with MSVC on Windows and GCC on Linux, for
-# x64, and leaves the CRT choice to its consumer. Its tests - the C suite, and a C++23 program that uses the header as
-# the applications that link libcandledb do - are built only when it is the top-level project.
+# An embeddable time-series store for financial market data, in C17: src/candledb.c is the engine, include/candledb.h
+# its interface. The library makes no system call and takes its memory only from its callers: it reaches the file
+# system through a host table its caller fills (cdb_host), and candledb_os - a target of its own, fenced by platform -
+# fills one from Windows or POSIX for the applications and the tests. It leaves the CRT choice to its consumer. Its
+# tests, C on tests/dd_test.h, are built only when it is the top-level project.
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-# gnu11, not c11: the POSIX path uses fdatasync, nanosleep and F_OFD_SETLKW, which strict ISO mode hides.
-set(CMAKE_C_EXTENSIONS ON)
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+# dd's C settings, the same script in every repository: dd_c_target(target) on every first-party C target.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-c.cmake")
 
-# Only when built directly; a consumer that fetches libcandledb does not want its tests, nor a C++ compiler for them.
-if(PROJECT_IS_TOP_LEVEL)
+# Only when built directly; a consumer that fetches libcandledb does not want its tests, nor a C++ compiler for the
+# header checks.
+if(PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD)
     include(CTest)
 endif()
 set(CANDLEDB_TESTS OFF)
-if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+if((PROJECT_IS_TOP_LEVEL OR DD_WORKSPACE_BUILD) AND BUILD_TESTING)
     set(CANDLEDB_TESTS ON)
     enable_language(CXX)
 endif()
@@ -45,8 +42,8 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
 dd_load_dependencies("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json")
 
 # The asan presets (.\dd.ps1 asan, ./dd asan) instrument every target here: AddressSanitizer, and with GCC
-# UndefinedBehaviorSanitizer made fatal. The on-disk structs are packed and the fixed-width leaves cast integers out
-# of them, so misaligned and out-of-bounds access are the failures that matter most.
+# UndefinedBehaviorSanitizer made fatal. The engine reads its pages' records by offset and the fixed-width leaves by
+# column, so misaligned and out-of-bounds access are the failures that matter most.
 option(CANDLEDB_SANITIZE "Build libcandledb and its tests with AddressSanitizer (and UBSan with GCC)" OFF)
 if(CANDLEDB_SANITIZE)
     if(MSVC)
@@ -62,80 +59,150 @@ if(CANDLEDB_SANITIZE)
     endif()
 endif()
 
-# Warnings are /W4 with MSVC and -Wall -Wextra with GCC, and every target builds without one. They are
-# libcandledb's own: a consumer's targets keep theirs.
-function(candledb_options target)
-    if(MSVC)
-        target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 ${ARGN})
-    else()
-        target_compile_options(${target} PRIVATE -Wall -Wextra)
+# The page checksum is CRC-32C: the processor's instruction on x64 where it has SSE4.2, and a table elsewhere and on
+# a processor without it. The engine is compiled for the x86-64 baseline, so it runs on every x64 processor; only the
+# instruction's fenced file is compiled with SSE4.2 (MSVC needs no option for its intrinsics), and it runs only where
+# cdb_cpu_x64.c, compiled for the baseline too, finds the instruction. CMake chooses the files, not conditions in the
+# code.
+if(CMAKE_C_COMPILER_ARCHITECTURE_ID)
+    string(TOLOWER "${CMAKE_C_COMPILER_ARCHITECTURE_ID}" _candledb_target)
+else()
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _candledb_target)
+endif()
+if(_candledb_target MATCHES "^(x64|amd64|x86_64)$")
+    set(_candledb_crc src/cdb_crc_sse42.c src/cdb_cpu_x64.c)
+    if(NOT CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+        set_source_files_properties(src/cdb_crc_sse42.c PROPERTIES COMPILE_OPTIONS -msse4.2)
     endif()
+else()
+    set(_candledb_crc src/cdb_crc_portable.c)
+endif()
+
+# The engine, with the structural audit compiled in (cdb_audit_on.c) or out (cdb_audit_off.c).
+function(candledb_library target audit)
+    add_library(${target} STATIC
+        include/candledb.h
+        include/dd.h
+        src/candledb.c
+        src/cdb_base.c
+        src/cdb_base.h
+        ${_candledb_crc}
+        src/cdb_audit_${audit}.c)
+    dd_c_target(${target})
+    # dd.h is in include/, beside candledb.h, and on the public path with it.
+    target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 endfunction()
 
-# The library is compiled for AVX2, as it always has been. Like the warnings, these flags are its own, not its
-# consumers'.
-function(candledb_library target)
-    target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    candledb_options(${target})
-    if(MSVC)
-        target_compile_options(${target} PRIVATE /arch:AVX2)
-    else()
-        target_compile_options(${target} PRIVATE -msse4.2 -mavx2)
-    endif()
-endfunction()
-
-add_library(candledb STATIC src/candledb.c src/candledb.h)
+candledb_library(candledb off)
 add_library(libcandledb::candledb ALIAS candledb)
-candledb_library(candledb)
+
+# The operating system's cdb_host (include/candledb_os.h): Windows or POSIX files, a range lock, a sleep. It calls
+# nothing of the engine's, so the tests link it beside either build of the engine.
+if(WIN32)
+    add_library(candledb_os STATIC include/candledb_os.h src/cdb_os_win.c)
+else()
+    add_library(candledb_os STATIC include/candledb_os.h src/cdb_os_posix.c)
+endif()
+add_library(libcandledb::candledb_os ALIAS candledb_os)
+dd_c_target(candledb_os)
+target_include_directories(candledb_os PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 if(CANDLEDB_TESTS)
-    # The audit build: CANDLEDB_AUDIT walks the handle's page cache and hash table at the exit of every mutating call
-    # (docs/testing.md), so a leaked pin or a stale hash entry fails the call that leaked it.
-    add_library(candledb_audit STATIC src/candledb.c)
-    candledb_library(candledb_audit)
-    target_compile_definitions(candledb_audit PRIVATE CANDLEDB_AUDIT)
+    # The audit build walks the handle's page cache and hash table at the end of every mutating call
+    # (docs/design.md#tests), so a leaked pin or a stale hash entry fails the call that leaked it.
+    candledb_library(candledb_audit on)
 
-    add_executable(test_candledb src/test_candledb.c src/candledb_internal.h)
-    target_link_libraries(test_candledb PRIVATE candledb)
-    add_executable(test_candledb_audit src/test_candledb.c)
-    target_link_libraries(test_candledb_audit PRIVATE candledb_audit)
-    foreach(_candledb_test IN ITEMS test_candledb test_candledb_audit)
-        candledb_options(${_candledb_test})
-        if(MSVC)
-            target_compile_definitions(${_candledb_test} PRIVATE _CRT_SECURE_NO_WARNINGS)
-        endif()
-    endforeach()
+    set(candledb_test_sources
+        tests/api_tests.c
+        tests/basic_tests.c
+        tests/candledb_tests_main.c
+        tests/cdb_test.c
+        tests/cdb_test.h
+        tests/dd_test.h
+        tests/fault_tests.c
+        tests/fixed_tests.c
+        tests/host_tests.c
+        tests/integrity_tests.c
+        tests/keys_tests.c
+        tests/memory_tests.c
+        tests/os_tests.c
+        tests/retention_tests.c
+        tests/scan_tests.c
+        tests/spill_tests.c
+    )
+    # The suites over either build of the engine; they reach its checksum and audit hooks (src/cdb_base.h).
+    function(candledb_test_program name engine)
+        add_executable(${name} ${candledb_test_sources})
+        dd_c_target(${name})
+        target_link_libraries(${name} PRIVATE ${engine} candledb_os)
+        target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    endfunction()
+    candledb_test_program(candledb_tests candledb)
+    candledb_test_program(candledb_tests_audit candledb_audit)
 
-    add_executable(test_candledb_cxx tests/cxx_api.cpp)
-    target_compile_features(test_candledb_cxx PRIVATE cxx_std_23)
-    target_link_libraries(test_candledb_cxx PRIVATE libcandledb::candledb)
-    candledb_options(test_candledb_cxx /EHsc)
-
-    # Each test runs in a folder of its own in the build tree and keeps the databases it makes in tmp/ there, so no
-    # two tests share a file however CTest schedules them.
+    # Each test runs in a folder of its own in the build tree, where the os suite makes its files and removes them
+    # again, so no two tests share a file however CTest schedules them. The other suites keep their files in memory.
     function(candledb_add_test name)
         set(directory "${CMAKE_CURRENT_BINARY_DIR}/tests/${name}")
         file(MAKE_DIRECTORY "${directory}")
         add_test(NAME ${name} COMMAND ${ARGN} WORKING_DIRECTORY "${directory}")
     endfunction()
 
-    candledb_add_test(candledb_suite test_candledb)
-    candledb_add_test(candledb_audit test_candledb_audit)
-    # A leaked page pin goes unseen in the suite's 32 MiB cache, and fails some later write with CANDLEDB_FULL once
-    # the clock sweep runs out of victims; caches of 16 and 32 pages find it at once.
-    candledb_add_test(candledb_cache16 test_candledb --cache 16)
-    candledb_add_test(candledb_cache32 test_candledb --cache 32)
-    candledb_add_test(candledb_cxx test_candledb_cxx)
-    set_tests_properties(candledb_suite PROPERTIES LABELS "candledb;headless" TIMEOUT 300)
-    set_tests_properties(candledb_audit PROPERTIES LABELS "candledb;headless;audit" TIMEOUT 300)
-    set_tests_properties(candledb_cache16 candledb_cache32 PROPERTIES LABELS "candledb;headless;lowmem" TIMEOUT 300)
-    set_tests_properties(candledb_cxx PROPERTIES LABELS "candledb;headless" TIMEOUT 60)
+    set(candledb_suites basic retention spill keys scan fixed integrity api fault memory host os)
+    foreach(suite IN LISTS candledb_suites)
+        candledb_add_test(candledb-${suite} candledb_tests "${suite}.*")
+        set_tests_properties(candledb-${suite} PROPERTIES LABELS "candledb;headless" TIMEOUT 300)
+    endforeach()
+    candledb_add_test(candledb-audit candledb_tests_audit)
+    set_tests_properties(candledb-audit PROPERTIES LABELS "candledb;headless;audit" TIMEOUT 600)
+    # A leaked page pin goes unseen in the suites' 32 MiB caches, and fails some later write with DD_LIMIT once the
+    # clock sweep runs out of victims; caches of 16 and 32 pages find it at once.
+    candledb_add_test(candledb-cache16 candledb_tests --cache 16)
+    candledb_add_test(candledb-cache32 candledb_tests --cache 32)
+    set_tests_properties(candledb-cache16 candledb-cache32 PROPERTIES LABELS "candledb;headless;lowmem" TIMEOUT 600)
+
+    # The vendored dd.h and dd_test.h are dd's own (cmake/dd-h.cmake).
+    add_test(NAME dd-h COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -P ${PROJECT_SOURCE_DIR}/cmake/dd-h.cmake)
+    set_tests_properties(dd-h PROPERTIES LABELS "candledb;headless")
+
+    # dd's allocation-site test (cmake/alloc-sites.cmake, the same script in every repository): no source of the
+    # library or of its host calls the C runtime's allocator - its callers provide one - and no file is allowed to.
+    add_test(NAME alloc-sites COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_SOURCE_DIR} "-DDIRS=src;include"
+        "-DALLOWED=" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/alloc-sites.cmake)
+    # A scan that finds no files still exits 0, so the output must report that it checked at least one.
+    set_tests_properties(alloc-sites PROPERTIES LABELS "candledb;headless"
+        PASS_REGULAR_EXPRESSION "alloc-sites: [1-9][0-9]* C files checked, none allocates outside the base")
+
+    # Each public header compiled alone, as C and as C++, in a translation unit of its own, so that none leans on what
+    # another included before it.
+    set(candledb_header_checks)
+    foreach(header IN ITEMS candledb.h candledb_os.h dd.h)
+        string(MAKE_C_IDENTIFIER "${header}" header_check)
+        foreach(ext IN ITEMS c cpp)
+            set(check "${CMAKE_CURRENT_BINARY_DIR}/header_checks/${header_check}.${ext}")
+            file(CONFIGURE OUTPUT "${check}" CONTENT "#include \"${header}\"\n")
+            list(APPEND candledb_header_checks "${check}")
+        endforeach()
+    endforeach()
+    add_library(candledb_header_checks OBJECT ${candledb_header_checks})
+    target_link_libraries(candledb_header_checks PRIVATE libcandledb::candledb)
+    dd_c_target(candledb_header_checks)
+    # The build compiles them; the test compiles any that changed since.
+    add_test(NAME candledb-headers COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --config $<CONFIG>
+        --target candledb_header_checks)
+    set_tests_properties(candledb-headers PROPERTIES LABELS "candledb;headless")
+
+    add_subdirectory(examples)
+    candledb_add_test(candledb-quickstart "${CMAKE_COMMAND}" "-DEXAMPLE=$<TARGET_FILE:candledb_quickstart>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/examples/check.cmake")
+    set_tests_properties(candledb-quickstart PROPERTIES LABELS "candledb;headless" TIMEOUT 60)
 
     if(CANDLEDB_SANITIZE AND NOT MSVC)
         # A sanitizer run is only worth having if a finding fails it: a signed overflow must fail CTest and show its
         # diagnostic, even when UBSAN_OPTIONS would let it recover.
         add_executable(ubsan_failure_probe tests/ubsan-failure.c)
-        candledb_options(ubsan_failure_probe)
+        dd_c_target(ubsan_failure_probe)
         add_test(NAME candledb_ubsan_failure
                  COMMAND "${CMAKE_COMMAND}"
                          "-DPROBE=$<TARGET_FILE:ubsan_failure_probe>"

@@ -53,7 +53,7 @@ case "$cmd" in
     test-release) test_cfg release "$@" ;;
     asan)         test_cfg asan "$@" ;;
     clean)        rm -rf "build/x64-linux" ;;
-    fmt)          find src tests -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0 2>/dev/null | xargs -0 -r clang-format -i ;;
+    fmt)          find src include tests examples -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0 2>/dev/null | xargs -0 -r clang-format -i ;;
     *)
         echo "Unknown command: $cmd" >&2
         echo "" >&2

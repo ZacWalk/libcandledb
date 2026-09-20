@@ -1,747 +1,295 @@
-# libcandledb Design
-
-Reference description of the code in [src/candledb.c](../src/candledb.c) and
-[src/candledb.h](../src/candledb.h). It documents what the implementation does
-today, not a roadmap.
-
----
-
-## 1. Workload and data model
-
-libcandledb is a single-file, embeddable store for financial time series
-(ticks, candles), with one ingester process and many concurrent reader
-processes.
-
-```
-Key:    (symbol: uint64, time: uint64, seq: uint32)   — unique, ordered by that triple
-Value:  opaque bytes, 0 .. 65000 B
-```
-
-`symbol` is opaque to the engine; it selects which per-symbol index to use.
-`time` is an arbitrary monotonic-ish integer (nanoseconds in practice).
-`seq` breaks ties between events that share a timestamp, which is normal in
-market data (one aggressive order prints several fills under a single
-exchange nanosecond). Series that are naturally unique per timestamp use
-`seq = 0` and the seq-less API wrappers. Duplicate
-`(symbol, time, seq)` insertion is rejected with `CANDLEDB_INVAL`.
-
-> Format history: v6 added `seq` to the key, widening `LeafSlot` from 16 to
-> 20 bytes and `SkipNode` from 144 to 148; v7 added the per-page CRC-32C
-> trailer (§3.1a) and the optional fixed-width leaves. There is no migration
-> path between versions: `CANDLEDB_MAGIC` is now `"SPIKEDB\x07"`, and a file
-> written in another version is refused.
-
-Design consequences of the workload:
-
-| Workload property | Design response |
-|---|---|
-| Append-dominant, occasionally out of order | Fast-append path plus in-leaf sorted insert |
-| Range scan `[t0, t1]` per symbol is the dominant read | One skip-list descent, then a doubly-linked leaf walk |
-| "What is the newest tick?" polled constantly | `min_time` / `max_time` / `record_count` cached in a per-symbol root page |
-| Files far larger than RAM | No `mmap`; explicit page cache over `pread` / `ReadFile` |
-| One writer, many reader processes | OS file range lock, shared for readers, exclusive for writers |
-| Crash safety without WAL cost | Copy-on-write pages + double-buffered CRC-checked meta pages (see §5 for where this is still incomplete) |
-| Retention (drop old data) | `candledb_truncate_before` frees whole leaves |
-
-Explicit non-goals: secondary indexes, variable-length keys, cross-batch
-transactions, MVCC snapshot isolation, compression, big-endian hosts, and
-thread safety within a single `CandleDB*` handle.
-
----
-
-## 2. File layout
-
-Every page is 64 KB (`CANDLEDB_PAGE_SIZE`).
-
-| Pages | Contents |
-|---|---|
-| 0–1 | Meta page A / meta page B (double-buffered, CRC-32C) |
-| 2–17 | Symbol directory (`CANDLEDB_SYMDIR_PAGES = 16`) |
-| 18+ | `SymbolRoot` pages, skip-list node pages, leaf pages, freelist pages |
-
-Pages 18 and above are allocated dynamically: the freelist is consulted
-first, then a bump watermark (`total_pages_allocated`) extends the file.
-There is no fixed ordering of page kinds beyond page 18 — a page's type is
-implied by whatever references it.
-
-The on-disk format is little-endian only, and all on-disk structs use
-`#pragma pack(push, 1)`.
-
----
-
-## 3. On-disk structures
-
-### 3.1 Meta page
-
-```c
-struct MetaPage {
-    uint64_t magic;                    /* "SPIKEDB\x07" */
-    uint64_t txn_id;                   /* monotonic; higher valid one wins */
-    uint64_t total_pages_allocated;    /* bump watermark */
-    uint32_t freelist_head;            /* page id, or INVALID */
-    uint32_t symbol_count;
-    uint64_t reader_epoch;             /* bumped on each commit */
-    uint32_t user_meta_len;
-    uint8_t  user_meta[4096];          /* [u16 klen][u16 vlen][key][val]... */
-    uint8_t  reserved[...];
-    uint32_t crc32;                    /* CRC-32C over the preceding bytes */
-};
-```
-
-Meta pages are never held in the page cache; they are read and written
-directly through the I/O helpers into `db->meta_buf[2]`.
-
-`magic` is `CANDLEDB_MAGIC`: the bytes `SPIKEDB` followed by the format
-version. They spell the library's former name, SpikeDB, and keep it on
-purpose, because every existing file carries them.
-
-`user_meta` holds the caller's ingest cursor (see
-`candledb_batch_put_meta`). Putting it in the meta page rather than in a
-record is what makes it commit and roll back with the data in the same
-transaction, which is what an ingester needs to restart without a gap or
-a double-apply. It costs no extra page and no extra fsync. Rollback is
-free as well: `txn_rollback` re-reads the meta page from disk.
-
-The checksum is CRC-32C (Castagnoli), computed with SSE4.2 `_mm_crc32_*`
-when CPUID reports support and with a table-driven software fallback
-otherwise. The polynomial is internal to libcandledb but must stay stable
-across both paths.
-
-### 3.1a Page checksum trailer
-
-**Every** page reserves its last 4 bytes for a CRC-32C of the bytes before
-it; the meta page's own `crc32` field already sat there, so data pages
-just adopt the same convention. `page_write_checked` stamps it and
-`page_read_checked` verifies it, and every data page goes in and out
-through exactly those two helpers, so there is one place that could forget
-and it is covered by every test that reads anything back.
-
-A read that fails verification returns `CANDLEDB_CORRUPT` from `page_pin`
-rather than serving the bytes. That matters more here than in a general
-store: a silently torn leaf does not crash anything, it just returns a
-wrong price into a model or an order.
-
-The layouts that previously ran to the end of a page were trimmed to fit:
-the leaf value heap now grows down from `CDB_PAGE_BODY` instead of
-`CANDLEDB_PAGE_SIZE`, the free list holds one fewer id, and the symbol
-directory holds 4095 slots per page instead of 4096 (65520 total).
-
-Cost is one CRC pass per page write and per cache miss. On the 100k-record
-benchmark that is ~130 page writes, which does not move ingest throughput;
-on a cold scan it is a few percent of the read it accompanies.
-
-### 3.2 Symbol directory (pages 2–17)
-
-An open-addressed hash table of 16-byte slots:
-
-```c
-struct SymDirSlot { uint64_t symbol; uint32_t root_page; uint32_t _pad; };
-```
-
-16 pages × 4096 slots = 65536 slots total. The home slot is
-`mix64(symbol) % 65536`; collisions probe linearly, wrapping across page
-boundaries and back to page 2. A slot is empty when both `symbol` and
-`root_page` are zero. On the first write for a symbol, a `SymbolRoot` page
-is allocated and installed here, and `symbol_count` is bumped in the meta
-page; the root is seeded with `rng_state = mix64(symbol ^ 0xC0FFEE)` and
-`current_max_level = 1`.
-
-The directory is fixed-size and never grows: a symbol count approaching
-65536 degrades probe length, and a full directory returns `CANDLEDB_FULL`.
-
-`candledb_symbol_drop` leaves a **tombstone** (`root_page = INVALID` with
-the symbol id retained) rather than zeroing the slot, because zeroing it
-would cut the probe chain of any symbol that collided with it. Lookups
-probe past tombstones and creation reuses the first one it saw, so
-repeated drop/recreate cycles do not leak slots.
-
-### 3.3 SymbolRoot page (one per symbol)
-
-```c
-struct SymbolRootPage {
-    uint64_t symbol;
-    uint64_t min_time;              /* UINT64_MAX when empty */
-    uint64_t max_time;              /* 0 when empty */
-    uint64_t record_count;
-    uint64_t leaf_count;
-    uint32_t first_leaf, last_leaf; /* INVALID when empty */
-    uint8_t  current_max_level;     /* tallest in-use skip-list level */
-    uint32_t rng_state;             /* per-symbol LCG for tower heights */
-    uint32_t current_node_page;     /* node page currently being packed */
-    uint64_t head_forward[16];      /* the skip list's head sentinel */
-};
-```
-
-This page is the entry point for every operation on a symbol. Because the
-head sentinel's `forward[]` array lives inline, growing the skip list's
-height never relocates the head.
-
-`candledb_max_time`, `candledb_min_time` and `candledb_count` are a single
-read of one field of this page (`read_root_field`), so a polling bot pays
-one warm cache hit per call.
-
-### 3.4 Skip-list node and node pages
-
-```c
-struct SkipNode {              /* 148 bytes */
-    uint64_t first_time;       /* first key of the leaf it points at */
-    uint32_t first_seq;
-    uint32_t leaf_page;
-    uint8_t  level;            /* tower height, 1..16 */
-    uint64_t forward[16];      /* node refs; 0 = nil */
-};
-```
-
-Nodes are packed into node pages (16-byte header, 442 nodes per 64 KB
-page) rather than burning a page per tower. A node is addressed by a
-64-bit *node ref*: `page_id << 24 | slot`, with 1-based slots so that ref
-`0` can mean nil. `SymbolRoot.current_node_page` is the page currently
-being filled; slots are handed out by bumping `used_count`, and a new page
-is allocated when it fills. Individual node slots are never recycled.
-Node pages are chained through `next_node_page` from the current one, so
-`candledb_symbol_drop` can enumerate and free a symbol's whole index.
-
-`CANDLEDB_MAX_LEVEL = 16` with `p = 0.5` indexes on the order of 2^16
-leaves per symbol.
-
-### 3.5 Leaf page
-
-A leaf uses one of two layouts, chosen by `LeafHeader.record_size`
-(0 = variable). The header is padded to 64 bytes so the fixed layout's
-columns stay naturally aligned.
-
-**Variable-width** (`record_size == 0`) — the default, for payloads that
-differ in size:
-
-```
-┌─ LeafHeader (64 B) ──────────────────────────────────────────────────┐
-│ symbol, min_time, max_time, record_count, value_heap_bottom,         │
-│ prev_leaf, next_leaf, skiplist_node_ref, record_size                 │
-├─ LeafSlot[record_count] — sorted by (time, seq), grows up ───────────┤
-│ { uint64 time; uint32 seq; uint32 value_offset;                      │
-│   uint16 value_len; uint16 pad }                                     │
-│                                                                      │
-│                        ─── free space ───                            │
-│                                                                      │
-├─ value heap — grows down from offset 65536 ──────────────────────────┤
-│ packed value bytes                                                   │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-Free space is `value_heap_bottom - (64 + 20 * record_count)`. A record
-needs `20 + value_len` bytes. Capacity is therefore 779 records for
-64-byte values and 1487 for 24-byte values.
-
-**Fixed-width** (`record_size != 0`, set by `candledb_symbol_define`) —
-three columnar arrays of fixed capacity
-`cap = (65532 - 64) / (12 + record_size)`:
-
-```
-┌─ LeafHeader (64 B) ──────────────────────────────────────────────────┐
-├─ times[cap]     — uint64, only record_count entries live ────────────┤
-├─ seqs[cap]      — uint32 ────────────────────────────────────────────┤
-├─ payloads[cap]  — record_size bytes each ────────────────────────────┤
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-This costs `12 + record_size` per record instead of `20 + value_len`, so
-10.5% more rows fit at 64-byte records and 22.3% more at 24-byte ones — on
-a 100 GB file that is tens of GB and proportionally less I/O. More
-importantly the payload column is contiguous, so `candledb_read_range` is
-one `memcpy` per leaf straight into the caller's array rather than a copy
-per record, and there is no value heap to fragment (`leaf_compact` is a
-no-op).
-
-Insert and delete shift three arrays instead of one slot directory, which
-is the trade for not storing an offset per record.
-
-`leaf_find` / `leaf_key_at` / `leaf_val_at` hide the difference, so
-lookups, iteration, splits, truncation and verify are written once.
-
-Leaves of one symbol form a doubly-linked list in time order via
-`prev_leaf` / `next_leaf`, and each leaf carries `skiplist_node_ref`, a
-back-pointer to its index node.
-
-### 3.6 Freelist page
-
-A singly-linked chain from `MetaPage.freelist_head`. Each page has a
-16-byte header (`next_page`, `count`) followed by up to 16379 page IDs.
-`page_free` pushes onto the head page, or turns the freed page itself into
-a new head when the current head is full. `page_alloc` pops from the head,
-and consumes an emptied head page as the allocation.
-
----
-
-## 4. Algorithms
-
-### 4.1 Descent
-
-`descend(root_pg, time, seq)` walks the skip list from
-`current_max_level - 1` down to level 0, following `forward[level]` while
-the next node's `(first_time, first_seq) <= (time, seq)`. It returns:
-
-- `leaf_page` — the rightmost leaf whose first key is `<= (time, seq)`,
-  falling back to `first_leaf` when no such node exists (i.e. the key
-  precedes all data);
-- `pred_ref[level]` — the predecessor node ref at each level, reused
-  directly by `skiplist_splice`.
-
-Carrying `first_seq` on the node matters: without it a run of records
-sharing one timestamp that spans several leaves would descend to the
-last of those leaves and miss the earlier ones.
-
-Within a leaf, `leaf_search` is a scalar binary search over the slot
-directory returning the first slot with key `>= target` plus an `exact`
-flag — at most about 12 comparisons on a full leaf.
-
-### 4.2 Insert (`symbol_insert`)
-
-Three cases, in order of frequency:
-
-1. **Fast append.** The key sorts after every record in the target leaf,
-   the leaf has no room, and it is the last leaf
-   (`next_leaf == INVALID`). A fresh leaf is allocated,
-   the record is written into it, the chain is linked, the root's
-   counters and `last_leaf` are updated, and a new index node is spliced
-   in at a random height. No data is moved. This is the dominant ingest
-   path.
-2. **In-leaf insert.** `leaf_upsert` places the value at
-   `value_heap_bottom`, `memmove`s the slot-directory tail by one slot,
-   and updates the header. Existing values never move. When the key is
-   already present and `CANDLEDB_PUT_OVERWRITE` was requested, the value
-   is rewritten in place if it fits in the old slot's span and appended
-   to the heap otherwise; the record count and the leaf's time bounds are
-   unchanged, and the abandoned bytes are reclaimed by the next
-   `leaf_compact`.
-3. **Split.** When the target leaf is full and the append path does not
-   apply, `leaf_split` moves the upper half of the records (and their
-   values) into a new leaf, compacts the surviving half's value heap
-   (`leaf_compact`, using a reusable scratch page), splices the new leaf
-   into the linked list, and adds an index node at a random height. The
-   record is then retried into whichever half now covers its time.
-
-Tower heights come from `random_level`, a per-symbol LCG in
-`SymbolRoot.rng_state` yielding `p = 0.5` — the height is stored on disk
-so it survives reopen without a global RNG.
-
-`skiplist_splice` links the new node at levels `0 .. level-1` using the
-predecessor refs from the descent, raises `current_max_level` if needed,
-and writes the leaf's `skiplist_node_ref` back-pointer.
-
-### 4.3 Batch write (`candledb_write`)
-
-1. Acquire the exclusive file lock; refresh meta.
-2. `txn_begin`.
-3. `qsort` the batch by `(symbol, time, seq)`, with the submission index
-   as the final tiebreaker so entries touching one key apply in the order
-   the caller queued them.
-4. Walk the sorted entries; because they are grouped by symbol, the
-   symbol-directory lookup happens once per distinct symbol. Puts go
-   through `symbol_insert` (with `overwrite` set for
-   `CANDLEDB_PUT_OVERWRITE` entries), deletes through `symbol_delete`.
-   A delete of an absent key, or of a symbol that was never written, is a
-   no-op rather than an error — replaying a correction has to be safe.
-   A symbol root page is only created for entries that actually insert.
-5. Apply any queued `user_meta` updates to the in-memory meta page.
-6. On any failure, roll back and return `CANDLEDB_FULL` if the cache ran
-   out of unpinned victims, otherwise the originating status (so a
-   duplicate key surfaces as `CANDLEDB_INVAL`).
-7. Otherwise `txn_commit`, then release the lock.
-
-`candledb_write` does not clear the batch; reusing it without
-`candledb_batch_clear` will replay the same records and fail as
-duplicates.
-
-### 4.4 Point lookup (`lookup_key`)
-
-One helper backs all four public forms. Shared lock → refresh meta →
-symbol lookup → descend → `leaf_search`, then:
-
-| `dir` | Public entry point | Slot taken |
-|---|---|---|
-| `0` | `candledb_get`, `candledb_get_seq` | `pos`, only if `exact` |
-| `-1` | `candledb_get_le` (as-of, `seq = UINT32_MAX`) | `pos` if exact, else `pos - 1` |
-| `+1` | `candledb_get_ge` (`seq = 0`) | `pos`, if within the leaf |
-
-When the chosen slot falls outside the landing leaf, the directional
-forms walk `prev_leaf` / `next_leaf`. Every key on a neighbouring leaf
-lies on one side of the target, so re-running the same search there lands
-on the last slot (going backwards) or slot 0 (going forwards); empty
-leaves are simply skipped. The value is copied into a `malloc`'d buffer
-the caller frees with `candledb_free`.
-
-`get_le` is the point-in-time primitive — last trade as of `T`,
-prevailing quote as of `T` — and is what avoids lookahead bias in feature
-pipelines.
-
-### 4.5 Range scan
-
-Positioning (`iter_position`) descends to the leaf covering the target key
-and walks forward to the first slot inside `[time_lo, time_hi]`. The range
-is inclusive on both ends and covers every `seq` at each timestamp;
-records are yielded in `(time, seq)` order. Positioning is `O(log N)`; the
-rest of the scan is a linked-list walk over sorted, contiguous leaf
-payload.
-
-Records are copied out **a chunk at a time** (`iter_fill`): up to 1024
-records or 256 KB, packed into an iterator-owned buffer as
-`[u64 time][u32 seq][u32 len][bytes]`. `candledb_iter_next` then serves
-from that buffer with no locking, no pinning and no per-record copy — the
-pointer it hands back points straight into the chunk. Total bytes copied
-is the same as the old per-record path, but the page is pinned once per
-leaf instead of once per record.
-
-`candledb_iter_next_batch` exposes the chunk directly for replay loops.
-A short non-zero return only means the chunk ran out.
-
-Positioning and the chunk fill stop at a page they cannot read (failed
-checksum, I/O or lock error, allocation failure). Every recorded failure
-bumps the handle's `err_gen`; the iterator compares it around each step
-and keeps the cause in its `status`, so `candledb_iter_status` tells a
-damaged page apart from the end of the range. Records before the failure
-are still delivered. `read_range` uses the same check around positioning.
-
-#### Isolation
-
-The default mode holds the shared lock for the iterator's lifetime. The
-view is stable, but **the writer is blocked until the iterator closes** —
-with the workload this store targets (hours-long training scans against a
-live ingester) that means an unbounded ingest stall, so it is only
-appropriate for short scans.
-
-`CANDLEDB_SCAN_NONBLOCKING` drops the lock between chunks. A writer then
-waits at most for one chunk copy. The cost is isolation: reads are
-read-committed, not snapshot. On each refill the iterator compares
-`txn_id` against the value it last saw, and if the file has moved on it
-re-descends from just past the last key it handed out — `(t, seq + 1)`,
-or `(t + 1, 0)` when `seq` is saturated, which is exactly "strictly
-greater" without needing a second search mode. Consequences, all of them
-intentional:
-
-- the cursor only ever moves forward and never repeats a record;
-- records committed ahead of the cursor become visible mid-scan;
-- records inserted behind it are not revisited;
-- a record can be deleted before the cursor reaches it;
-- once the range is exhausted the iterator stays finished — it is not a
-  live tail.
-
-A true snapshot is a bigger change than it looks. Modified pages are
-rewritten **in place** at commit (only pages the transaction allocated are
-ever spilled early), so an older reader's version is gone as soon as the
-writer flushes. Real MVCC here needs pre-image copies in an undo area
-plus epoch-based reclamation and a cross-process reader registry; page
-copy-on-write alone does not work, because a skip-list node has many
-incoming references (predecessor `forward[]` pointers at every level, plus
-`leaf_page` and the leaf's `skiplist_node_ref` back-pointer), so
-relocating one page cascades without bound.
-
-#### Direction
-
-`CANDLEDB_SCAN_REVERSE` walks newest to oldest: positioning finds the
-greatest key `<= time_hi` (`cursor_seek_rev`, walking `prev_leaf` when the
-landing leaf holds nothing at or below the target) and the chunk fill
-steps down through each leaf. "Give me the last N ticks" and "walk back to
-the session open" are then bounded work instead of a scan from the start
-of the range. The non-blocking resume point mirrors accordingly —
-`iter_resume_key` steps down instead of up.
-
-`candledb_iter_seek` repositions a live iterator in its current direction,
-reusing its lock and buffer.
-
-Merged scans are forward-only.
-
-#### Merged multi-symbol replay
-
-`candledb_scan_multi` keeps one small cursor per symbol — `(leaf, slot)`
-plus the key of the record it is sitting on — and a binary min-heap of
-cursor indices ordered by `(time, seq, symbol)`. Filling a chunk pops the
-heap, copies that record, advances the cursor, and sifts down; only the
-output chunk is buffered, so memory is `O(symbols)` plus one chunk rather
-than one chunk per symbol. Advancing inside a leaf reuses the pin the copy
-already took, so the common case is one pin per record.
-
-Caching each cursor's current key on the cursor is what lets the heap be
-ordered without pinning anything.
-
-The resume point after a concurrent commit has to be symbol-aware. Several
-symbols printing at the same nanosecond is the normal case, not an edge
-case, so resuming at `(t, seq + 1)` would silently drop every tie that had
-not been emitted yet, and resuming at `(t, seq)` would re-emit the ones
-that had. `multi_reposition` therefore seeks every cursor to `(t, seq)`
-inclusive and then drops that exact key for symbols at or below the last
-one emitted. Because every cursor resumes from the same global point, the
-merged stream is guaranteed non-decreasing: records that landed behind the
-global cursor are skipped rather than emitted late.
-
-The cost is one re-descent per symbol per commit observed, which is why
-non-blocking merges suit watchlists of tens to hundreds rather than
-thousands.
-
-### 4.6 Delete (`symbol_delete`, `candledb_delete_range`)
-
-`symbol_delete` descends to the leaf, `memmove`s the slot directory down
-over the removed slot, and then has three cases to repair:
-
-- **Leaf still populated, slot 0 removed.** The leaf's first key changed,
-  so its index node's `(first_time, first_seq)` is rewritten through the
-  leaf's `skiplist_node_ref` back-pointer. Ordering is preserved because
-  the new first key still sits strictly between the predecessor node's
-  leaf and the successor node's.
-- **Leaf still populated, slot 0 kept.** Nothing to do beyond compacting
-  the value heap.
-- **Leaf now empty.** `leaf_unlink` removes it from the doubly-linked
-  chain, calls `skiplist_unlink`, and frees the page. Leaving an empty
-  leaf in place would be a correctness bug, not just waste: its index
-  node's key would no longer describe anything, so a descent could stop
-  at it and report a present record as missing.
-
-`skiplist_unlink` needs the *predecessors* of a node whose key it knows
-exactly, which is what `descend_ex(..., strict = true)` provides — it
-stops at the first node whose key is `>=` the target instead of `>`. Each
-level below the node's tower height is repatched to skip it, and
-`current_max_level` is recomputed from the head. Node slots themselves
-are never recycled, matching the insert path.
-
-Finally the root's `record_count` is decremented and `min_time` /
-`max_time` are re-read from `first_leaf` / `last_leaf`.
-
-`candledb_delete_range` repeatedly finds the lowest key `>= time_lo` and
-deletes it while that key is `<= time_hi`. Each pass removes exactly one
-record, so progress is guaranteed and no key list has to be materialized
-— `O(k log N)` for `k` deletions, which is the right trade for an
-operation that runs during corrections rather than on the hot path.
-
-### 4.7 Retention (`candledb_truncate_before`)
-
-Under the exclusive lock, in one transaction:
-
-1. Walk the leaf chain from `first_leaf`, calling `page_free` on every
-   leaf that is empty or whose `max_time < cutoff`.
-2. The first surviving leaf is partially truncated by `leaf_drop_below`
-   (`memmove` the slot directory down, then compact the value heap) and
-   becomes the new `first_leaf` with a cleared `prev_leaf`.
-3. Recompute `leaf_count`, `min_time`, `last_leaf` and `record_count` on
-   the root page.
-4. For each skip-list level, walk the chain and splice out nodes whose
-   target leaf no longer belongs to this symbol, is empty, or has
-   `max_time < cutoff`. Surviving nodes get their `first_time` refreshed,
-   and `current_max_level` is recomputed from the head's `forward[]`.
-
-Because leaves are freed before any node page is allocated in the same
-transaction, the freed pages cannot be confused with live ones during the
-splice pass.
-
----
-
-## 5. Transactions and crash safety
-
-There is no write-ahead log. Durability comes from copy-on-write page
-allocation plus a double-buffered meta page.
-
-**Commit** (`txn_commit`):
-1. `cache_flush_all` writes every dirty page, sorted by page ID so the
-   kernel sees ascending, coalescible writes.
-2. `fdatasync` / `FlushFileBuffers` — data pages are now durable.
-3. Copy the active meta to the inactive slot, increment `txn_id` and
-   `reader_epoch`, recompute the CRC, write that meta page.
-4. Flush again — the meta is now durable.
-5. Flip the in-memory `active_meta` marker. This publishes the
-   transaction.
-
-`CANDLEDB_WRITE_NOSYNC` skips steps 2 and 4. Ordering and atomicity are
-unchanged — the meta flip still publishes all-or-nothing — but a power
-loss can lose recent commits, because the meta page may reach the platter
-before the data it refers to. Two fsyncs per commit is right for a batch
-loader and wrong for a tick ingester committing every few milliseconds,
-and the exchange is the system of record anyway: on restart the ingester
-resumes from the cursor in `MetaPage.user_meta`. `candledb_sync` flushes
-on the caller's own schedule.
-
-**Rollback** (`txn_rollback`) and a failed commit both go through
-`txn_discard`: drop the dirty cache slots, then re-read *both* meta pages
-and re-pick the active one, which restores `freelist_head` and the bump
-watermark (the transaction mutates the in-memory active meta in place, so
-re-reading is the cheapest way to undo it). Re-reading both rather than
-just the active one matters when a commit failed after the new meta had
-already reached the disk: the handle then adopts the state the file
-actually has instead of a mutated copy of the old one. Pages allocated by
-the failed transaction stay unreachable and are effectively leaked until
-reused via the watermark.
-
-**Recovery** (`candledb_open`): read both meta pages, validate magic and
-CRC, and adopt the valid one with the higher `txn_id`. If neither
-validates, the open fails with `CANDLEDB_CORRUPT`. Anything written by a
-half-completed transaction is unreachable from the surviving meta. A
-file shorter than the reserved pages is formatted only if it is empty or
-holds nothing but zero page bodies — what an interrupted format leaves,
-since format writes the zeroed symbol directory first and the meta pages
-last; a truncated database or a file that never was one, even one whose
-first page happens to be zero, is refused with `CANDLEDB_CORRUPT`,
-untouched.
-
-#### Where this is not yet true
-
-Step 1 writes **modified pre-existing pages in place** — only pages the
-transaction *allocated* are new. Those pages are reachable from the old
-meta at the same page ids, so writing them publishes them, flip or no
-flip. A crash or I/O error partway through step 1 therefore leaves some
-of the batch visible under the old `txn_id`.
-
-This is measured, not theoretical: `test_io_write_failure_unwinds` fails
-the second page write of a commit and finds a file whose root page reports
-the new record count while the leaf chain is still the old one —
-`candledb_verify` calls it corrupt. The next successful commit rewrites
-both consistently and repairs it, but a reader in between sees a database
-that does not verify. A commit made after the flip itself was lost — a
-torn or damaged newest meta, or a crash just before it — is worse off: it
-starts from the older meta's allocation watermark and can hand out pages
-the lost commit had already linked in through in-place pages. Measured: a
-symbol the lost commit added through the symbol directory ended up
-sharing its root page with the next symbol written, and its scans
-returned that symbol's records with no error.
-
-So the accurate statement today is: **the meta flip is atomic; the flush
-that precedes it is not.** Making a batch genuinely all-or-nothing needs
-the pre-images of in-place pages written to a log area and fsynced before
-step 1, with recovery restoring them when it finds an uncommitted log.
-That is a format change (a log region plus a meta pointer to it) and is
-the top open item.
-
-Torn writes inside the data region are detected — every page carries a
-CRC-32C trailer — but not repaired.
-
----
-
-## 6. Page cache
-
-A fixed pool of 64 KB slots, backed by one 4096-byte-aligned allocation
-(`_aligned_malloc` / `posix_memalign`). No `mmap`, so the file may grow far
-beyond RAM.
-
-- **Lookup**: open-addressed hash table sized to the next power of two
-  ≥ 2× capacity, keyed by page ID → slot index.
-- **Pinning**: `page_pin` (reads from disk on miss), `page_pin_zero`
-  (skips the read for freshly allocated pages), `page_unpin`,
-  `page_dirty`. All page access goes through these.
-- **Eviction** (`cache_evict`): a clock sweep with two passes. Pass 1
-  takes a clean unpinned victim (no I/O). Pass 2 spills a dirty unpinned
-  victim to disk and reuses it, but **only if the slot is `fresh`** —
-  i.e. its page ID was allocated by the current transaction. Spilling
-  such a page is safe because it is not reachable from any committed meta
-  page, so writing it early does not publish it; publication only happens
-  at the meta flip. Pre-existing pages are modified in place, so writing
-  their mid-transaction bytes would destroy the copy that a rollback (or a
-  concurrent reader on the older meta) still needs.
-- **Cache exhaustion**: if no victim can be found, `db->cache_oom` is set,
-  the transaction is rolled back, and the caller sees `CANDLEDB_FULL`. In
-  practice this means leaked pins, such as an iterator that was never
-  closed.
-- **Rollback** (`cache_discard_dirty`) invalidates both dirty slots and
-  clean-but-`fresh` slots, since the latter hold spilled mid-transaction
-  bytes whose page IDs are about to return to the freelist.
-
-I/O is `pread` / `pwrite` on POSIX and `ReadFile` / `WriteFile` with
-`OVERLAPPED` offsets on Windows. Those five calls — read, write, fsync,
-lock, unlock — are reached through a per-handle function table
-(`CandleDB_IoOps` in `src/candledb_internal.h`) that defaults to the real
-implementations. The test suite installs a wrapper to fail the Nth call of
-a kind, which is the only way to reach the error-handling half of the
-code; nothing in a release build changes but one indirect call per page.
-
----
-
-## 7. Concurrency
-
-**Within a process**, a `CandleDB*` handle is *not* thread-safe. Give each
-thread its own handle or serialize access externally.
-
-**Across handles and processes**, coordination uses a single OS file range
-lock on one byte at file offset `1 << 40` — far past any real data:
-
-- Readers (`get`, `scan`, `min_time` / `max_time` / `count`) take it
-  **shared**.
-- Writers (`write`, `truncate_before`) take it **exclusive** for the whole
-  transaction.
-- `candledb_scan` holds the shared lock from creation until
-  `candledb_iter_close`, so a long-lived iterator blocks the writer for
-  its whole life. `CANDLEDB_SCAN_NONBLOCKING` takes and releases it once
-  per chunk instead (see §4.5).
-
-An iterator holds no page pins between calls in either mode, so releasing
-the lock between chunks is safe: the caller only ever sees bytes already
-copied into the iterator's own buffer.
-
-Implemented with `LockFileEx` on Windows and `fcntl(F_OFD_SETLKW)` on
-Linux, with an `F_SETLKW` fallback.
-
-After acquiring the lock, every operation calls `db_refresh_meta`, which
-re-reads both meta pages and switches to the newer valid one. If another
-process committed, clean unpinned cache slots are invalidated so stale
-pages are not served.
-
----
-
-## 8. Limits and constants
-
-These are the values the code actually computes; `CDB_STATIC_ASSERT`
-checks at compile time that each structure and capacity stops short of the
-checksum trailer.
-
-| Constant | Value |
-|---|---|
-| `CANDLEDB_PAGE_SIZE` | 65536 (65532 usable + 4-byte CRC trailer) |
-| `CANDLEDB_MAX_LEVEL` | 16 |
-| `CANDLEDB_SYMDIR_PAGES` | 16 (4095 slots per page, 65520 total) |
-| `CANDLEDB_RESERVED_PAGES` | 18 |
-| Max value length | 65000 bytes |
-| Max fixed `record_size` | 16384 bytes |
-| Transactional user metadata | 4096 bytes |
-| Min cache size | 16 pages (1 MiB); smaller requests are raised |
-| Skip-list nodes per node page | 442 |
-| Page IDs per freelist page | 16379 |
-| Leaf header | 64 bytes |
-| Records per leaf, variable | 779 at 64 B values, 1487 at 24 B |
-| Records per leaf, fixed | 861 at 64 B (+10.5%), 1818 at 24 B (+22.3%) |
-
-Status codes: `CANDLEDB_OK` (0), `CANDLEDB_NOT_FOUND` (-1),
-`CANDLEDB_ERROR` (-2), `CANDLEDB_FULL` (-3), `CANDLEDB_CORRUPT` (-4),
-`CANDLEDB_INVAL` (-5). Open flags: `CANDLEDB_OPEN_READONLY` (the file must
-already exist and is never created).
-
----
-
-## 9. Rationale notes
-
-- **Skip list of *leaves*, not records.** Indexing individual tick records
-  would explode index size and I/O. Indexing leaf pages gives B+tree-like
-  scan behavior with skip-list-simple inserts and no rebalancing.
-- **Values inside the leaf.** No separate heap means a scan touches one
-  page kind, and crash safety has one fewer structure to keep consistent.
-  The cost is a 65000-byte value ceiling.
-- **No `mmap`.** Target files run into hundreds of GB; an explicit cache
-  bounds resident memory and keeps I/O behavior predictable.
-- **No WAL.** Batches are large and infrequent enough that two flushes per
-  commit are cheaper than writing every record twice.
-- **Duplicate `(symbol, time, seq)` rejected rather than overwritten.** Silent
-  overwrite hides ingest bugs; rejection fails the whole batch atomically.
-- **Per-symbol RNG on disk.** Tower heights stay reproducible across
-  process restarts without any global state.
-
----
-
-## 10. Not implemented
-
-These are known gaps, not planned commitments:
-
-- Asynchronous read-ahead during long scans (`candledb_prefetch` warms the
-  cache synchronously instead).
-- SIMD intra-leaf search (the scalar binary search is far below I/O cost).
-- Online compaction of leaf chains fragmented by heavy mid-time inserts.
-- MVCC / snapshot isolation. `CANDLEDB_SCAN_NONBLOCKING` gives
-  read-committed scans that do not stall the writer, but there is still
-  no stable snapshot (see §4.5).
-- Reuse of individual skip-list node slots. A symbol's node pages are
-  freed wholesale by `candledb_symbol_drop`, but slots inside a live
-  symbol's node page are never recycled.
-- `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`.
-- Big-endian hosts, thread safety on a shared handle, compression.
+# libcandledb design
+
+libcandledb keeps records keyed by `(symbol, time, seq)` in one file of 64 KiB pages: for each symbol, a skip list
+over a chain of leaf pages sorted by `(time, seq)`. Handles in one process or several share the file through the
+host's lock - readers shared, one writer exclusive - and a commit ends by writing one of two checksummed meta pages.
+This document says how the store is built, what it promises, and why. [api.md](api.md) lists the calls, and
+[include/candledb.h](../include/candledb.h) holds their contracts. The workspace's rules are dd's - the
+[C rules](../../dd/docs/c.md), [memory](../../dd/docs/memory.md), [threads](../../dd/docs/threads.md),
+[dd.h](../../dd/docs/dd-h.md) and [testing](../../dd/docs/testing.md) - and are not repeated here.
+
+## The parts
+
+| File | What it holds |
+| --- | --- |
+| [include/candledb.h](../include/candledb.h) | The public API: the store, batches, scans, the host table, constants |
+| [include/candledb_os.h](../include/candledb_os.h) | `cdb_os_host` and `cdb_os_remove`: the operating system's host |
+| [src/candledb.c](../src/candledb.c) | The engine: the format, cache, transactions, index, leaves, scans and checks |
+| [src/cdb_base.h](../src/cdb_base.h) | Private: `CDB_CHECK`, the CRC-32C entry points, the audit hook |
+| [src/cdb_base.c](../src/cdb_base.c) | `cdb_trap`, and the table-driven CRC-32C that is the reference |
+| `src/cdb_crc_sse42.c`, `src/cdb_cpu_x64.c` | On x64: CRC-32C by the SSE4.2 instruction, and the CPUID check for it |
+| `src/cdb_crc_portable.c` | Elsewhere: no instruction, so the table serves |
+| `src/cdb_audit_on.c`, `src/cdb_audit_off.c` | The audit hook: the structural audit, or nothing |
+| `src/cdb_os_win.c`, `src/cdb_os_posix.c` | The operating system's host: Win32, or POSIX |
+| [tests/cdb_test.h](../tests/cdb_test.h) | The tests' in-memory file system, its fault injection, and the fixtures |
+| [examples/quickstart.c](../examples/quickstart.c) | A store on the operating system's host: write, read, scan |
+
+CMake builds the engine as `candledb` (`libcandledb::candledb`) and the host as `candledb_os`
+(`libcandledb::candledb_os`), a target of its own: the engine never links it. With the tests it builds the engine a
+second time as `candledb_audit`, whose every mutating call ends in the structural audit (`cdb_debug_check`), so a
+leaked pin fails the call that leaked it. The target processor chooses the checksum files: on x64, only
+`cdb_crc_sse42.c` is compiled for SSE4.2, and a store asks `cdb_cpu_x64.c` once, as it opens, whether to use it. Both
+paths must agree bit for bit, or a file written on one machine is unreadable on another.
+
+## Data
+
+The engine makes no file-system call and calls no allocator of its own. It reaches the file through the `cdb_host` the
+caller fills, and takes memory only from blocks and allocators the caller passes
+([memory](../../dd/docs/memory.md#instances-one-block)).
+
+- **The store** is one block: the handle, the page cache (`cache_pages` pages of 64 KiB, at least
+  `CDB_MIN_CACHE_PAGES`), its slots, a hash table of page ids, the flush order, and one scratch page for compaction,
+  formatting and backup. `cdb_db_size` sizes it, `cdb_db_init` lays it out in the caller's memory, and
+  `cdb_db_create` and `cdb_db_destroy` take it from an allocator and give it back.
+- **A batch** is one block of entries and bytes (64 and 4096 when its config says 0). Made without an allocator, it
+  refuses an entry past its block with `DD_LIMIT`; with one, it grows through it. `cdb_batch_clear` keeps the growth
+  and `cdb_batch_free` gives it back.
+- **An iterator** is one block: its chunk buffer, and for a merged scan a cursor and a heap slot for each symbol.
+- **Results** land in the caller's memory ([results](../../dd/docs/memory.md#results)): a looked-up value in the
+  caller's slice, or `DD_TOO_SMALL` with the length it needs; `cdb_read_range`'s records and `cdb_list_symbols`'s ids
+  in the caller's slices, an empty slice counting them. A scanned record's value points into the iterator's chunk
+  until the iterator's next call.
+- **The host** `candledb_os` takes each open file's state and a path's system form from `cdb_os.alloc`; the `cdb_os`
+  must outlive every store and iterator using it, and must not move.
+
+## Threads
+
+A `cdb_db` belongs to one thread at a time: the engine takes no lock of its own in memory and keeps no mutable global
+state ([threads](../../dd/docs/threads.md#locks)). Any number of handles, in one process or several, share a file
+through the host's lock, which waits until it is held:
+
+- **A read** takes the shared lock, rereads the meta pages, answers, and unlocks.
+- **A write** takes the exclusive lock for the whole transaction, so no handle reads a commit half made.
+- **A blocking scan** keeps the shared lock from `cdb_iter_init` to `cdb_iter_close`: a stable view, while writers
+  wait. A nonblocking scan takes the lock for each chunk instead.
+- **On one handle**, reads made while its blocking scan is open count inside the scan's lock, and a write is refused
+  with `DD_ACCESS_DENIED` rather than waiting on itself.
+- **An iterator borrows its store**: the store does not track its iterators, so close every one first.
+- **`cdb_wait_for_txn`** polls the commit counter, sleeping through the host's `sleep_ms` for 1, 2, 4 and then 5 ms.
+
+## The file
+
+The file is an array of 64 KiB pages, each ending in a CRC-32C of the bytes before it. Its structures are written in
+the processor's byte order, and the format is little-endian, so the library runs only on little-endian processors:
+`cdb_db_init` refuses another with `DD_UNSUPPORTED`. `_Static_assert`s in `candledb.c` pin every layout.
+
+| Pages | What they hold |
+| --- | --- |
+| 0 and 1 | The meta pages A and B |
+| 2 to 17 | The symbol directory: 65520 slots of 16 bytes, a symbol and its root page |
+| 18 on | Root, node, leaf and free-list pages, where the allocator put them |
+
+A meta page holds the magic, the commit's `txn_id`, the extent (`total_pages`: every page the commit can reach lies
+below it), the free list's head, the symbol count, a legacy epoch still bumped for v7 compatibility, and the user
+metadata: up to 4096 bytes of `[u16 klen][u16 vlen][key][value]`, from byte 44. The newer valid meta is the store;
+the other is the one before it.
+
+Free pages are a chain of free-list pages, each holding up to 16379 page ids. A page comes from the list first, the
+last freed first, and otherwise from the end of the file, up to page `0xFFFFFFFE`; an empty list page is itself handed
+out. Freed pages return to the list, and the file never shrinks.
+
+**Compatibility.** `CDB_FORMAT_VERSION` is 7, and the low byte of `CDB_MAGIC`, the first eight bytes of a meta page,
+is the format version. A file of another format has no valid meta page and is refused with `DD_MALFORMED`, unchanged:
+there is no migration. A change to any layout bumps both, and the old files stay unreadable.
+
+## Symbols, skip lists and leaves
+
+- **The directory** places a symbol at `mix64(symbol) % 65520` and probes linearly across its 16 pages, wrapping. A
+  dropped symbol leaves a tombstone (root `0xFFFFFFFF`), because clearing its slot would cut the probe chain of every
+  symbol that collided with it. A new symbol takes the first tombstone on its chain, else the empty slot that ends
+  it, so a dropped symbol's slot is used again; only a directory whose every slot holds a live symbol refuses a new
+  symbol with `DD_LIMIT`.
+- **A root page**, one for each symbol, holds its time bounds, record and leaf counts, first and last leaf, record
+  size (0 for variable width), and its skip list's head: 16 forward links, the tallest level in use, the random state
+  and the node page being filled.
+- **The skip list indexes leaves**, not records: one node for each leaf, keyed by the leaf's first `(time, seq)`, its
+  tower 1 to 16 levels high, each level with probability 1/2 from the root's random state, seeded from the symbol. A
+  node page holds a 16-byte header and up to 442 nodes of 148 bytes. A node ref is the page in its high 40 bits and
+  the 1-based slot in its low 24; 0 is nil. Node slots are never reused: an unlinked node keeps its slot. A symbol's
+  node pages are chained from its root, so a drop can free them.
+- **Leaves** are linked both ways in key order, each with a 64-byte header. A variable-width leaf has 20-byte slots
+  (time, seq, offset, length) growing up from the header and values growing down from the checksum. A fixed-width
+  leaf, for a symbol given a record size by `cdb_symbol_define`, has three columns - times, seqs, payloads - and no
+  slots, so `cdb_read_range` copies a leaf's payloads at once. A fixed row is 12 bytes and the record, and a leaf holds
+  at least 4 rows, which is what bounds `CDB_MAX_RECORD_SIZE`.
+- **Nodes and slots are packed**, so they are read and written field by field (`get_u64` and its kin); the aligned
+  structures are read in place.
+
+## Writes and transactions
+
+Every call that changes the store - `cdb_write`, `cdb_symbol_define`, `cdb_truncate_before`, `cdb_delete_range` and
+`cdb_symbol_drop` - is one transaction. `write_begin` takes the exclusive lock, rereads the meta pages and opens the
+transaction, and holds nothing if it fails. The work changes pages in the cache. Then exactly one ending runs:
+`write_done` commits and unlocks, `write_failed` rolls back and unlocks, and `write_nothing` unlocks when nothing
+changed. Any failure rolls the whole call back: a batch holding one duplicate key fails with `DD_EXISTS`, and the
+store is unchanged.
+
+- **A batch is sorted first**: data by `(symbol, time, seq)`, then the metadata, ties in the order added. The
+  directory is searched once for each symbol, and entries for one key apply in the order they were added.
+- **Inserts try the last leaf first**: ingest is overwhelmingly sorted. An insert past the end of a full last leaf
+  starts a new leaf, so sorted ingest fills leaves completely; an insert into a full leaf elsewhere repacks it and the
+  new record by bytes into at most three leaves (`leaf_repack_put`).
+- **Deletes compact their leaf.** A leaf left empty is unlinked from its chain and its index, and its page freed;
+  when a leaf's first key changes, its node is rekeyed (`leaf_rekey`). If compaction or a page read fails before
+  commit, the entire deletion or truncation rolls back.
+- **`cdb_symbol_drop`** frees the symbol's leaves, node pages and root, and leaves a tombstone.
+
+## The page cache
+
+The cache is the store's `cache_pages` slots, found through its hash table of page ids. `page_pin` holds a data page,
+`symdir_pin` holds a directory page, and `page_pin_zero` holds a page about to be laid out. A changed page is marked
+with `page_dirty`, and its bytes are valid only until `page_unpin`. A miss reads the page through the host and checks
+its CRC. A mismatch, a page id at or past the extent, or a data link into the reserved pages is `DD_MALFORMED`.
+
+A clock hand, going round the slots in turn and keeping no record of use, chooses a victim: first a slot that is
+empty or holds a clean, unpinned page; failing that, a dirty page that is fresh - allocated by this transaction past
+the last commit's extent - which is written early, or "spilled", and counted in `cdb_stats.cache_spills`. With
+neither, the call fails with `DD_LIMIT`. So a transaction may write far more new pages than the cache holds, but every
+existing page it changes stays in the cache until the commit.
+
+**Why only fresh pages spill.** Writing a changed existing page before the commit would destroy, in the file, the copy
+that a rollback, or a reader on the older meta, still needs. A fresh page lies past the extent the last commit
+published, so nothing reaches it until a meta naming it is written: a rollback forgets it, and so does a crash.
+
+At commit, `cache_flush_all` writes the dirty pages in page order, so the storage sees sequential writes it can
+coalesce. When another handle has committed, the next call drops this handle's clean, unpinned pages, which the other
+writer may have rewritten; while nothing commits, the cache is kept from call to call.
+
+## Durability and crash safety
+
+`txn_commit` writes every dirty page, flushes, writes the inactive meta - the new `txn_id`, extent, free list and
+user metadata - straight to the file, flushes again, and makes that meta the active one. The meta pages are never
+cached. On open, and before every call, the store reads both metas and takes the valid one with the higher `txn_id`
+(A on a tie); a valid meta has the magic and its checksum.
+
+| The commit stops | The next open finds |
+| --- | --- |
+| Before it starts, after spills | The previous commit, whole; the spilled pages lie past its extent |
+| While writing the data pages | The previous meta over pages partly changed in place: a mix |
+| After the first flush, before the meta is whole | The previous meta over changed pages; a torn meta fails its CRC |
+| After the meta, before the second flush | The new commit, or the mix, as the storage kept the meta |
+| After the second flush | The new commit, whole |
+
+A handle that stays open reads the same once it next takes the lock. A commit that fails once started drops the
+handle's whole cache, which may not match the file, and rereads the metas; writes that reached the file are not
+undone. A failure before the commit drops only the transaction's changed and fresh pages.
+
+- **The checksums** turn a torn or damaged page into `DD_MALFORMED` on the read that meets it, never a wrong answer.
+- **The extent** must fit the file: a file shorter than its active meta's extent is refused with `DD_MALFORMED`.
+- **Formatting is restartable.** `db_format_fresh` writes the 16 directory pages, then meta A, then meta B, then
+  flushes. A writable open formats a missing or empty file, and formats again a file that an interrupted format left:
+  at most 18 pages, all bodies zero, the meta checksums 0 and the first directory page's checksum that of a zero
+  body. Any other file without a valid meta is `DD_MALFORMED` and unchanged, a file of zeros included.
+
+### What v7 cannot recover
+
+- **Pages changed in place.** A commit that stops before its meta is whole leaves the previous meta over a mix of old
+  and new pages. The file opens, `cdb_verify` may report it damaged, and nothing repairs it.
+- **The user metadata.** It lives in the meta page, so after such a stop it names the previous commit while the
+  leaves may hold part of the next: an ingest cursor kept there does not match the records.
+- **`CDB_WRITE_NOSYNC`** skips both flushes, so the storage may keep the writes in any order: an interruption can lose
+  commits or damage the file.
+- **A failed second flush** is ambiguous: the call reports it, and the file holds the new commit or the mix.
+- **`cdb_sync`** flushes completed writes under the exclusive lock; it repairs nothing.
+
+After such a failure, restore a copy from `cdb_backup` or rebuild from the source before trusting the data or a cursor.
+
+## Scans
+
+A scan names its symbols, a closed range `[time_lo, time_hi]`, and flags. Without `CDB_SCAN_MERGE` it lists exactly
+one symbol; with it, any number, as one stream in `(time, seq, symbol)` order through a min-heap of cursors, and a
+symbol listed twice is scanned twice. `CDB_SCAN_REVERSE` runs newest to oldest, for single-symbol scans only.
+
+Records are copied out of the leaves a chunk at a time - until it holds 1024 records or 256 KiB - and `cdb_iter_next`
+and `cdb_iter_next_batch` hand them out from the chunk. A blocking scan holds the shared lock throughout. A nonblocking
+scan takes the lock for each chunk, and when the commit counter has moved, it descends again from just past the last
+key it gave (a merge from the last `(time, seq, symbol)`), so it reads what is committed rather than a stable view.
+
+`cdb_iter_init` fails only on the scan itself (its range, symbols and flags), its block, or taking the lock and
+rereading the metas. A page or I/O failure met while positioning or reading stops the iterator instead, and
+`cdb_iter_status` says why it stopped (`DD_OK` at the end of the range). A merge stops as soon as any input fails; it
+does not fill the rest of its chunk from the other inputs. `cdb_iter_seek` repositions a single-symbol scan and
+clears its status.
+
+## The host
+
+The engine reaches the file only through `cdb_host` - open, close, lock, unlock, an optional publish, an optional
+`os_error`, and `sleep_ms` - and through the `dd_file_reader` and `dd_file_writer` that open fills: positional reads
+and writes, a size, and a flush that may be null where nothing needs flushing. The file never shrinks, so the
+writer's `resize` is never called. The tests fill one from memory; `candledb_os` fills one from the operating system.
+
+| | Windows (`cdb_os_win.c`) | POSIX (`cdb_os_posix.c`) |
+| --- | --- | --- |
+| Paths | UTF-8 to UTF-16; a path that is not valid UTF-8 goes to the ANSI API | UTF-8 bytes, as they are |
+| Lock | `LockFileEx` on one byte at 1 TiB | `F_OFD_SETLKW` on one byte at 1 TiB, else `flock` |
+| Flush | `FlushFileBuffers` | `fdatasync`; `fsync` on Apple |
+| Backup stage | `copy.cdb` in a new folder `.candledb-<pid>-<n>` | A new file `.candledb-<pid>-<n>.tmp`, mode 0600 |
+| Publish | `MoveFileEx` with write-through, never replacing | `link()`, so the file system needs hard links |
+
+Both hosts lock per handle, so two handles in one process contend as two processes do. Every process on one file must
+use the same lock protocol. A path holding a NUL is `DD_INVALID_ARGUMENT`. A backup is staged in the destination's
+folder, so publishing it is a rename or a link within one file system, not a copy. On Windows the stage is a folder of
+its own so that not even a short-name alias exposes the staged file at the final path; on POSIX the directory is not
+flushed after publishing.
+
+**Backups.** `cdb_backup` takes the shared lock, opens a stage (`CDB_OPEN_STAGE`), copies the committed extent raw,
+flushes it, unlocks, and then publishes it at the path, which must not exist: an existing entry is `DD_EXISTS`, and
+the destination is not changed. A host without `publish` gives `DD_UNSUPPORTED`. A failure leaves no copy, and commits
+after the copy do not reach it. The backup does not verify the source; run `cdb_verify` for that.
+
+## Errors
+
+Errors follow [the C rules](../../dd/docs/c.md#errors-and-checks): a call returns a `dd_status` and fills the caller's
+`dd_error`.
+
+- **Note, then finish.** A failure is recorded where it happens (`note`: the status, words, the page and the host's
+  system code) and the public call's `finish` copies it into the caller's `dd_error`; a failure that recorded nothing,
+  such as a missing key, gets its status's name. `cdb_db_last_error` gives the whole `cdb_diagnostic`.
+- **The file is input.** Every link, count and length read from a page is checked before use, and a bad one is
+  `DD_MALFORMED` with the page named.
+- **`CDB_CHECK` is for bugs.** A broken invariant calls `cdb_trap`, which reports to stderr and aborts; malformed input
+  never reaches it.
+- **Open checks the metas and the extent; `cdb_verify` checks the rest**: leaf chains, ordering, counters, the index
+  and the free list, under the shared lock. It returns `DD_MALFORMED` when it finds errors, and its report keeps the
+  first. `cdb_stats_get` takes no lock and walks the free list as best it can.
+
+## Tests
+
+The suites run in memory, on `cdb_mem_fs` ([tests/cdb_test.h](../tests/cdb_test.h)): up to 8 files and 16 handles, a
+lock that never waits (a lock that would wait is `DD_TIMEOUT` and a counted conflict), and helpers that flip a bit,
+cut a file, or count the locks held. `cdb_mem_fs_fault` fails the nth call of one kind - size, read, write, flush,
+lock or publish. A `cdb_fixture` opens a store on it, and every allocation comes from the test's tally, so a leak
+fails the test ([allocation](../../dd/docs/testing.md#allocation)). Only the `os` suite makes real files, in its test's
+folder. What the crash and durability tests prove:
+
+| Test | What it proves |
+| --- | --- |
+| `spill.crash_safety_torn_meta` | With one meta zeroed the store opens on the other; with both, `DD_MALFORMED` |
+| `spill.spill_with_rollback` | A duplicate after spilling is `DD_EXISTS`, and the count is unchanged |
+| `spill.spill_aborted_then_reopen` | Pages spilled by a failed write are unreachable after reopening |
+| `spill.rollback_preserves_recycled_page` | A recycled page survives a failed write; `cdb_verify` passes |
+| `spill.spill_concurrent_reader` | A second handle sees each commit, and no lock stays held |
+| `fault.io_write_failure_unwinds` | A failed write is reported, the handle stays usable, the file opens |
+| `fault.io_fsync_failure_is_reported` | A failed flush is reported; the file holds the old commit or the new |
+| `fault.io_read_failure_is_reported` | A failed read is `DD_IO`, never a wrong answer, and leaks nothing |
+| `api.backup_only_publishes_complete_new_files` | A failed backup leaves no copy and no lock; a second is `DD_EXISTS` |
+| `integrity.open_preserves_foreign_files` | Text, zeros and damaged files are `DD_MALFORMED` and unchanged |
+| `integrity.open_checks_extent_and_retries_format` | A short file is refused; an interrupted format formats again |
+
+`fault.io_write_failure_unwinds` asserts what the engine guarantees: only a fault before any write reaches the file
+leaves the store atomic. `candledb-cache16` and `candledb-cache32` run every suite with a cache of 16 and 32 pages,
+where a leaked pin fails at once, and `candledb-audit` runs them over `candledb_audit`.
+
+## Where this lives
+
+- [include/candledb.h](../include/candledb.h): the contracts, constants and flags; `CDB_MAGIC`, `CDB_FORMAT_VERSION`.
+- [src/candledb.c](../src/candledb.c): the layouts `meta_page`, `symdir_slot`, `freelist_header`, `root_page` and
+  `leaf_header`; the cache `page_pin`, `cache_evict` and `cache_flush_all`; the transactions `write_begin`,
+  `read_begin`, `txn_commit`, `txn_discard` and `db_refresh_meta`; opening `db_load`, `db_blank` and
+  `db_format_fresh`; the index `symdir_lookup`, `leaf_repack_put` and `leaf_rekey`; scans `iter_start` and
+  `iter_refill`; `backup_pages`, `cdb_verify` and `cdb_debug_check`.
+- [src/cdb_base.h](../src/cdb_base.h): `CDB_CHECK`, the checksum and the audit hook.
+- [src/cdb_os_win.c](../src/cdb_os_win.c) and [src/cdb_os_posix.c](../src/cdb_os_posix.c): the operating system's
+  host.
+- [CMakeLists.txt](../CMakeLists.txt): the targets, the checksum files, the suites and the checks.
+- [tests/cdb_test.h](../tests/cdb_test.h): `cdb_mem_fs`, its faults, and `cdb_fixture`.

@@ -41,7 +41,7 @@ jobs:
       - name: Build and test (Linux)
         if: runner.os == 'Linux'
         run: ./dd test
-      # The on-disk structs are packed and the fixed-width leaves cast integers out of them, so misaligned and
+      # The engine reads its pages' records by offset and its fixed-width leaves by column, so misaligned and
       # out-of-bounds access are the failures that matter most.
       - name: AddressSanitizer (Windows)
         if: runner.os == 'Windows'

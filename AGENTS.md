@@ -1,151 +1,100 @@
-# libcandledb — agent instructions
+# libcandledb
 
-[README.md](README.md): what libcandledb is, how to build, test and use it.
-[docs/api.md](docs/api.md): every function and the semantics worth knowing.
-[docs/design.md](docs/design.md): how it works inside - page formats,
-algorithms, transactions, the page cache and locking; read the section for what
-you change, and update it rather than restating design here.
-[docs/testing.md](docs/testing.md): how it is tested and what is planned. The
-doc comments in [src/candledb.h](src/candledb.h) own each function's contract.
+libcandledb is a C17 library that stores market ticks and candles, keyed by `(symbol, time, seq)`, in one file of
+checksummed 64 KiB pages, for Windows x64 and Linux; it needs only dd.h, and reaches its file through a host table the
+caller fills. The workspace's shared rules are in [dd's docs](../dd/README.md); this file holds what is particular to
+libcandledb.
 
-## Non-negotiables
+## Commands
 
-- **C11, one file, nothing else.** The implementation is all of
-  `src/candledb.c`, over the C library and the OS file APIs; no dependency and
-  no C++ in the library. Platform code is guarded with `#ifdef _WIN32` /
-  `#ifdef _MSC_VER`, and builds with MSVC on Windows and GCC on Linux, x64 only.
-- **The public API holds still.** equity-app and price-app link the target
-  `candledb` (alias `libcandledb::candledb`) and include `candledb.h` from
-  `src/`. Add; never rename a header, function or target, or change a
-  signature.
-- **Never set the CRT.** `CMAKE_MSVC_RUNTIME_LIBRARY` is the consumer's choice,
-  and the library's warning and code-generation flags stay `PRIVATE`.
-- **Changing any on-disk struct changes the format.** There is no migration
-  path: bump `CANDLEDB_MAGIC`, update the matching `CDB_STATIC_ASSERT` (the
-  build fails until you do), and note it in [docs/design.md](docs/design.md)
-  and the README's status note. Little-endian only.
-- **Return `CandleDB_Status`**: `CANDLEDB_OK` (0), `CANDLEDB_NOT_FOUND` (-1),
-  `CANDLEDB_ERROR` (-2), `CANDLEDB_FULL` (-3), `CANDLEDB_CORRUPT` (-4),
-  `CANDLEDB_INVAL` (-5).
+Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./dd <command>` on Linux.
 
-## Invariants that break things silently
+| Task | Command |
+| --- | --- |
+| Build Debug and Release | `.\dd.ps1 build` (`debug` or `release` for one) |
+| Test, headless | `.\dd.ps1 test-debug` (`test-release`, `test` for both) |
+| One suite | `.\dd.ps1 test-debug -R candledb-keys`: what follows a test command goes to `ctest` |
+| One case | `build\x64-windows\debug\candledb_tests.exe "keys.*"`; `--list` prints the names |
+| A small cache | `.\dd.ps1 test-debug -L lowmem`, or the test program with `--cache 16` |
+| The audited engine | `.\dd.ps1 test-debug -R candledb-audit` |
+| Sanitizers | `.\dd.ps1 asan` (AddressSanitizer; on Linux, UBSan too) |
+| Format | `.\dd.ps1 fmt` |
+| Static analysis | `.\dd.ps1 debug`, then `pwsh ..\tools\analyze.ps1 -Project libcandledb` (`-Tidy` for clang-tidy) |
+| The MSVC environment in this shell | `.\dd.ps1 env` |
+| Remove the Windows builds | `.\dd.ps1 clean` |
 
-- **All page access goes through `page_pin` / `page_pin_zero` /
-  `page_unpin` / `page_dirty`.** Never touch `db->storage` directly.
-- **All OS I/O goes through `io_read` / `io_write` / `io_fsync` /
-  `file_lock` / `file_unlock`**, which dispatch via `db->io`. Call the
-  `*_os` implementations directly only from the default table itself,
-  or fault injection stops working.
-- **All data page writes go through `page_write_checked`.** It stamps the
-  CRC trailer. A page written with a bare `io_write` fails its own
-  checksum the next time it is read, which looks like disk corruption.
-- **The last 4 bytes of every page are the checksum.** Sizes and offsets
-  are relative to `CDB_PAGE_BODY`, never `CANDLEDB_PAGE_SIZE`. Any layout
-  that runs to the end of the page silently eats the CRC.
-- **Leaves have two layouts.** `LeafHeader.record_size == 0` is the
-  variable-width slot directory; non-zero is a fixed columnar leaf with no
-  slots at all. Read through `leaf_find` / `leaf_key_at` / `leaf_val_at`,
-  and only call `leaf_slots()` after checking `record_size == 0` —
-  otherwise you are reinterpreting the `times[]` column as slots.
-- **Every pin needs a matching unpin on every path, including errors.**
-  A leaked pin starves the clock sweep and surfaces much later as
-  `CANDLEDB_FULL` from an unrelated write. The `candledb_audit` and
-  low-memory (`candledb_cache16`, `candledb_cache32`) tests catch these
-  early.
-- **A pinned pointer is only valid while pinned.** Any intervening pin can
-  evict/reuse the slot, so re-pin rather than caching `uint8_t*` across
-  calls. Capture the page id *before* advancing a cursor, or the unpin
-  will target the wrong page.
-- **Mutations must set `page_dirty`** or they are lost at eviction.
-- **Writes happen inside a transaction** (`txn_begin` → mutate →
-  `txn_commit` / `txn_rollback`) while holding the exclusive file lock;
-  reads take the shared lock and call `db_refresh_meta` first.
-- **A failed commit unwinds through `txn_discard`, not just
-  `cache_discard_dirty`.** The writer mutates the active meta in place, so
-  abandoning a transaction must re-read both meta pages from disk;
-  `db_refresh_meta` will not do it for you (it short-circuits when the
-  on-disk `txn_id` has not moved).
-- **A commit is only atomic at the meta flip, not during the flush.**
-  Modified pre-existing pages are written in place beforehand, so an
-  interrupted commit can publish part of a batch. Do not add tests or docs
-  that assert all-or-nothing under a crash until the undo log exists —
-  docs/testing.md §6.
-- **Dirty spill safety:** only cache slots marked `fresh` (page allocated
-  by the current transaction) may be written to disk mid-transaction.
-  Spilling a pre-existing page would destroy the copy that rollback and
-  readers on the older meta still need. See §6 of the design doc before
-  touching `cache_evict` / `cache_flush_all` / `cache_discard_dirty`.
-- **Deleting a symbol directory slot leaves a tombstone.** Zeroing it
-  would cut the probe chain of any symbol that collided with it.
-- **An iterator borrows its handle and holds a file lock.** It must be
-  closed before `candledb_close`; the library does not track open
-  iterators and will not save a caller who gets the order wrong.
-- A `CandleDB*` handle is single-threaded by contract. Do not add locking
-  inside the handle to "fix" a threading bug in a caller.
+`.\dd.ps1 test` runs everything: the twelve suites, the audited engine, the 16- and 32-page caches, the example, and
+the header, `dd-h` and `alloc-sites` checks. Each run of the test program, and the example, has a folder of its own
+under `build\x64-windows\<config>\tests`.
 
 ## Layout
 
-| Path | Holds |
-|---|---|
-| `src/candledb.c` | The implementation, all of it |
-| `src/candledb.h` | The public header and every function's contract |
-| `src/candledb_internal.h` | Test-only hooks: the injectable I/O table, the CRC probe, the structural audit |
-| `src/test_candledb.c` | The C suite, on its own small harness; `--cache PAGES` for the low-memory passes |
-| `tests/cxx_api.cpp` | The header read by C++23, as the applications read it, and their round trip |
-| `tests/ubsan-failure.c`, `tests/ubsan-failure.cmake` | The probe that proves a UBSan finding fails the Linux `asan` build |
-| `cmake/` | The shared dependency loader and an empty pin list: libcandledb depends on nothing |
-| `docs/` | The API, the design and the testing plan |
-| `tmp/` | Scratch for direct runs of the suite (ignored); CTest's runs keep theirs in the build tree |
+- **`include/candledb.h`** is the public API and its contracts; **`include/candledb_os.h`** is the operating system's
+  host, a target of its own (`candledb_os`) that the engine never links.
+- **`src/candledb.c`** is the whole engine. `src/cdb_base.h` is private to the library and its tests: `CDB_CHECK`,
+  the CRC-32C entry points and the audit hook.
+- **The engine builds twice**: `candledb`, and for the tests `candledb_audit`, which audits the structure at the end of
+  every mutating call (`src/cdb_audit_on.c`), so a leaked pin fails the call that leaked it.
+- **`tests/cdb_test.h`** holds `cdb_mem_fs`, an in-memory host that injects faults, and `cdb_fixture`. Every suite but
+  `os` runs in memory; `os` makes real files in its test's folder.
+- **A new suite goes in four places**: its source in `candledb_test_sources` and its name in `candledb_suites`
+  (`CMakeLists.txt`), its `extern` in `tests/cdb_test.h`, and its entry in `suites[]` (`tests/candledb_tests_main.c`).
+- **`include/dd.h`, `tests/dd_test.h`, `cmake/dd-h.cmake` and `cmake/dd-c.cmake`** are dd's, copied byte for byte.
 
-## Verifying a change
+## Rules
 
-Build and test as [README.md](README.md#building-and-testing) shows, and read
-the counts (`Results: 68/68 passed`), not just the exit code. Done means:
+- **The engine has no file system and no allocator of its own**: files through the caller's `cdb_host`, memory from
+  the caller's blocks and allocators; `alloc-sites` fails an allocation in `src` or `include`
+  ([memory](../dd/docs/memory.md#the-rules)).
+- **Pin every page**: reach one through `page_pin`, `symdir_pin` or `page_pin_zero`, mark changes with `page_dirty`, and
+  `page_unpin` it on every path; its bytes are valid only while it is pinned.
+- **Trust nothing read from the file**: check each link, count and length before use and return `DD_MALFORMED`
+  naming the page; `CDB_CHECK` is for the engine's own bugs ([errors](../dd/docs/c.md#errors-and-checks)).
+- **Spill only fresh pages**: a changed page the last commit can reach stays in the cache until the commit
+  ([why](docs/design.md#the-page-cache)).
+- **One transaction for each mutating call**: `write_begin`, then exactly one of `write_done`, `write_failed` and
+  `write_nothing`.
+- **Note, then finish**: record a failure with `note` where it happens; the public call's `finish` copies it into the
+  caller's `dd_error`.
+- **Keep tombstones**: a dropped symbol's directory slot carries other symbols' probe chains.
+- **One thread for each `cdb_db`**: the engine has no lock in memory; handles and processes share a file through the
+  host's lock ([threads](../dd/docs/threads.md#locks)).
+- **A format change** changes `CDB_FORMAT_VERSION` and the low byte of `CDB_MAGIC` together, and design.md with them;
+  an old file is then refused, as nothing migrates.
+- **An API change** updates price-app in the same step.
 
-- `.\dd.ps1 test` passes on Windows, Debug and Release, with no warning at
-  MSVC's `/W4`, and `./dd test` passes on Linux with no warning from GCC's
-  `-Wall -Wextra` - from Windows, in WSL:
-  `wsl -d Ubuntu --cd /mnt/c/code/apps/libcandledb -- sh -c './dd test'`.
-- After touching leaf layout, pin handling, the transaction paths or anything
-  cast out of a page, `.\dd.ps1 asan` and `./dd asan` pass too.
-- With a Debug build present, the Clang Static Analyzer and clang-tidy (with
-  `.clang-tidy`) report nothing; from `C:\code\apps`:
-  `pwsh -NoProfile -File tools\analyze.ps1 -Project libcandledb -ClangTidy "<VS>\VC\Tools\Llvm\x64\bin\clang-tidy.exe"`,
-  then the same with `-Tidy`. A deliberate exception is a
-  `NOLINT(check): reason` comment.
+## Boundaries
 
-equity-app and price-app build a sibling `../libcandledb` checkout in place of
-their pin where their dependency declaration names it, so their tests can
-exercise your working tree.
+- **Always:** run the audited engine and the small caches (`-R candledb-audit`, `-L lowmem`) after touching the cache,
+  a transaction, the index or a leaf.
+- **Ask first:** changing `candledb.h` or `candledb_os.h`, the file format, the `cdb_host` contract, or
+  `cmake/alloc-sites.cmake`, which every repository shares.
+- **Never:** edit the files copied from dd, even through `fmt`. Change dd's master instead, then run
+  `pwsh dd/sync.ps1` from the workspace root.
+- **Never:** call `malloc` or the operating system from `src/candledb.c`; take memory from the caller, and reach files
+  through `cdb_host`.
+- **Never:** describe a commit as crash-atomic; state what
+  [design.md](docs/design.md#durability-and-crash-safety) shows a reader may see.
 
-## Tests
+## Before finishing
 
-`src/test_candledb.c` uses a tiny built-in harness — do not add a test
-framework.
+1. Build: `.\dd.ps1 build`. Warnings are errors.
+2. Test what the change touches: `.\dd.ps1 test-debug -R candledb-<suite>`; then `.\dd.ps1 test`.
+3. Sanitizers: `.\dd.ps1 asan`.
+4. Format: `.\dd.ps1 fmt`.
+5. Analysis, for a change to `src`: `pwsh ..\tools\analyze.ps1 -Project libcandledb` after a debug build.
+6. Build and test price-app, which builds this checkout as its sibling
+   ([what depends on what](../dd/docs/workspace.md#what-depends-on-what)): `..\price-app\dd.ps1 test`.
+7. Report the commands you ran, what failed, and the platforms you did not check; CI runs Windows and Linux.
 
-- Declare with `TEST(test_my_thing) { ... }`, assert with
-  `CHECK(cond, fmt, ...)` (fails and returns), finish with `PASS()`.
-- Call `cleanup()` before/after so `tmp/test_candledb.dat` does not leak
-  between tests. A `CHECK` failure returns immediately, so a failing test
-  leaks its handle and every later test then runs against stale data —
-  `cleanup()` warns when it cannot delete the file. Fix the *first*
-  failure before believing any that follow it.
-- Register the test by adding `run_test_my_thing();` to `main`, in order.
-- Each handle's cache is `TEST_CACHE` pages: 512 (32 MiB) by default, 16
-  and 32 in the low-memory passes.
-- Fault injection: install `g_fault_ops` with `candledb_internal_set_io`
-  and `fault_arm(FAULT_WRITE, n)`. Start every fault scenario from
-  `fresh_db_with(...)` — an aborted commit can leave the file damaged, and
-  a damaged file answers the next question about the wrong thing.
-- Any behavior change needs a test; crash-safety, fault-injection and
-  cache-spill paths already have dedicated tests to model after.
+## Documents
 
-## Style
-
-`.\dd.ps1 fmt` applies `.clang-format` (tabs, Allman braces, 120 columns) to
-`src/` and `tests/`; it needs clang-format on the PATH - Visual Studio ships one
-in `VC\Tools\Llvm\x64\bin`. Public symbols are `candledb_` / `CandleDB_`,
-internal statics `snake_case` with no prefix, macros and constants `CANDLEDB_`
-or `CDB_` in `UPPER_SNAKE_CASE`. On-disk structs live inside
-`#pragma pack(push, 1)`. Comments only where code needs explaining; new files
-carry `SPDX-License-Identifier: MIT`.
+| Read | When |
+| --- | --- |
+| [README.md](README.md) | for what the library is, and a first example |
+| [docs/design.md](docs/design.md) | before changing the format, the cache, transactions, scans, the host or the tests |
+| [docs/api.md](docs/api.md) | for the public calls, grouped, and their less obvious behaviour |
+| [include/candledb.h](include/candledb.h) | for a call's exact contract |
+| [../dd/docs/memory.md](../dd/docs/memory.md) | before allocating, or returning a result |
+| [../dd/docs/testing.md](../dd/docs/testing.md) | before writing a test |
+| [../dd/docs/build.md](../dd/docs/build.md) | for the `dd` wrappers, the checks and analysis |

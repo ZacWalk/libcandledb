@@ -1,300 +1,135 @@
-/*============================================================================
- * candledb.c  —  libcandledb v7 implementation
- *
- * See docs/design.md for design.
- *
- * Conventions:
- *   - All public symbols prefixed `candledb_` / `CandleDB_`.
- *   - Internal statics use `snake_case`.
- *   - All page access goes through page_pin / page_unpin / page_dirty.
- *   - All on-disk structs use #pragma pack(push, 1).
- *============================================================================*/
+/* candledb.c - libcandledb's engine: the page cache, transactions, the symbol directory, the skip lists and their
+   leaves, batches, scans, and the checks.
+   SPDX-License-Identifier: MIT
+
+   docs/design.md describes it. Pages are held through page_pin, symdir_pin or page_pin_zero, marked with page_dirty
+   and released with page_unpin. Every read, write, flush and lock goes through the host; page_write_checked stamps
+   the checksum on each non-meta page before writing it. The on-disk records are read and written as the structs
+   below where they lie aligned in a page, and field by field, through get_u64 and its kin, where they do not:
+   skip-list nodes and leaf slots. */
 
 #include "candledb.h"
-#include "candledb_internal.h"
 
+#include "cdb_base.h"
+
+#include <inttypes.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <stdarg.h>
-#include <assert.h>
-#include <errno.h>
-#include <stdint.h>
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <io.h>        /* _open_osfhandle, _fdopen: backup destination */
-#include <intrin.h>    /* __cpuid, _mm_crc32_* */
-#include <nmmintrin.h> /* _mm_crc32_u64 */
-typedef HANDLE cdb_fd_t;
-#define CDB_INVALID_FD INVALID_HANDLE_VALUE
-#else
-#include <unistd.h>
-#include <fcntl.h>
-#include <time.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#if defined(__SSE4_2__)
-#include <nmmintrin.h>
-#endif
-typedef int cdb_fd_t;
-#define CDB_INVALID_FD (-1)
-#endif
+/* ---- The file's layout -------------------------------------------------------------------------------------- */
 
-/*============================================================================
- * Helpers
- *============================================================================*/
-
-#define CDB_UNUSED(x) ((void)(x))
-#define CDB_MIN(a, b) ((a) < (b) ? (a) : (b))
-#define CDB_MAX(a, b) ((a) > (b) ? (a) : (b))
-
-/* Structural audit hook (docs/testing.md §5): walks the handle's cache and
- * hash table at points where no operation should be in flight. Compiled out
- * unless CANDLEDB_AUDIT is defined; the test build turns it on. */
-#ifdef CANDLEDB_AUDIT
-static void cdb_audit(CandleDB* db, const char* where)
+/* Every page keeps its last 4 bytes for a CRC-32C of the bytes before them, so every size and offset in a page stops
+   at PAGE_BODY: a layout that ran to the end of the page would eat the checksum. */
+enum
 {
-	char msg[192];
-	int n = candledb_internal_check(db, msg, sizeof(msg));
-	if (n)
-	{
-		fprintf(stderr, "\ncandledb: %d invariant failure(s) after %s: %s\n", n, where, msg);
-		fflush(stderr);
-		abort();
-	}
-}
-#define CDB_AUDIT(db) cdb_audit((db), __func__)
-#else
-#define CDB_AUDIT(db) ((void)0)
-#endif
+	PAGE_CRC_OFF = CDB_PAGE_SIZE - 4,
+	PAGE_BODY = CDB_PAGE_SIZE - 4
+};
 
-/* Every page reserves its last 4 bytes for a CRC-32C of the bytes before
- * it. The meta page already had its checksum there; data pages follow the
- * same convention so one helper can stamp and verify all of them. */
-#define CDB_PAGE_CRC_OFF (CANDLEDB_PAGE_SIZE - 4u)
-#define CDB_PAGE_BODY CDB_PAGE_CRC_OFF
-
-/* Compile-time guard for the on-disk layout. Every size below is baked
- * into files on disk, and every capacity has to stop short of the
- * checksum trailer. */
-#define CDB_STATIC_ASSERT(cond, name) typedef char cdb_assert_##name[(cond) ? 1 : -1]
-
-static uint64_t mix64(uint64_t x)
-{
-	x ^= x >> 33;
-	x *= 0xff51afd7ed558ccdULL;
-	x ^= x >> 33;
-	x *= 0xc4ceb9fe1a85ec53ULL;
-	x ^= x >> 33;
-	return x;
-}
-
-/* Software fallback: CRC-32C (Castagnoli) table-driven. Kept separate from
- * crc32_compute so the suite can assert the two paths agree byte for byte;
- * a divergence makes files written on one machine unreadable on another. */
-static uint32_t crc32c_sw(const void* data, size_t len)
-{
-	const uint8_t* p = (const uint8_t*)data;
-	uint32_t crc = 0xFFFFFFFFu;
-
-	static uint32_t table[256];
-	static int table_built = 0;
-	if (!table_built)
-	{
-		for (uint32_t i = 0; i < 256; i++)
-		{
-			uint32_t c = i;
-			for (int j = 0; j < 8; j++) c = (c >> 1) ^ (0x82F63B78u & -(int32_t)(c & 1));
-			table[i] = c;
-		}
-		table_built = 1;
-	}
-	for (size_t i = 0; i < len; i++) crc = (crc >> 8) ^ table[(crc ^ p[i]) & 0xFF];
-	return ~crc;
-}
-
-static uint32_t crc32_compute(const void* data, size_t len)
-{
-	const uint8_t* p = (const uint8_t*)data;
-
-#if defined(__SSE4_2__) || defined(_MSC_VER)
-	uint32_t crc = 0xFFFFFFFFu;
-	/* Hardware CRC32 (SSE4.2). MSVC always exposes the intrinsics; we still
-	 * runtime-feature-check via __cpuid on the first call.
-	 *
-	 * Note: _mm_crc32_u64 computes the *Castagnoli* polynomial (CRC-32C),
-	 * not the IEEE/zlib polynomial. We only need a strong checksum here
-	 * (meta page integrity), not interop with another CRC. The choice of
-	 * polynomial is internal to candledb, but it must be stable: the
-	 * software fallback below also computes CRC-32C. */
-	static int hw_checked = 0;
-	static int hw_ok = 0;
-	if (!hw_checked)
-	{
-		hw_checked = 1;
-#if defined(_MSC_VER)
-		int regs[4];
-		__cpuid(regs, 1);
-		hw_ok = (regs[2] & (1 << 20)) != 0; /* ECX bit 20 = SSE4.2 */
-#else
-		unsigned int eax, ebx, ecx, edx;
-		if (__builtin_cpu_supports("sse4.2")) hw_ok = 1;
-		(void)eax;
-		(void)ebx;
-		(void)ecx;
-		(void)edx;
-#endif
-	}
-	if (hw_ok)
-	{
-		size_t i = 0;
-#if defined(_M_X64) || defined(__x86_64__)
-		uint64_t c64 = crc;
-		for (; i + 8 <= len; i += 8)
-		{
-			uint64_t v;
-			memcpy(&v, p + i, 8);
-#if defined(_MSC_VER)
-			c64 = _mm_crc32_u64(c64, v);
-#else
-			c64 = __builtin_ia32_crc32di(c64, v);
-#endif
-		}
-		crc = (uint32_t)c64;
-#endif
-		for (; i + 4 <= len; i += 4)
-		{
-			uint32_t v;
-			memcpy(&v, p + i, 4);
-#if defined(_MSC_VER)
-			crc = _mm_crc32_u32(crc, v);
-#else
-			crc = __builtin_ia32_crc32si(crc, v);
-#endif
-		}
-		for (; i < len; i++)
-		{
-#if defined(_MSC_VER)
-			crc = _mm_crc32_u8(crc, p[i]);
-#else
-			crc = __builtin_ia32_crc32qi(crc, p[i]);
-#endif
-		}
-		return ~crc;
-	}
-#endif
-
-	return crc32c_sw(p, len);
-}
-
-/* Internal, not part of the public API: lets the suite compare the two CRC
- * paths in one process. Declared in candledb_internal.h. */
-uint32_t candledb_internal_crc32c(const void* data, size_t len, int force_software)
-{
-	return force_software ? crc32c_sw(data, len) : crc32_compute(data, len);
-}
-
-/*============================================================================
- * On-disk structures
- *============================================================================*/
-
-#pragma pack(push, 1)
-
-typedef struct MetaPage
+typedef struct meta_page
 {
 	uint64_t magic;
 	uint64_t txn_id;
-	uint64_t total_pages_allocated; /* bump-allocator watermark */
-	uint32_t freelist_head;         /* page id of first free-list page, or INVALID */
+	uint64_t total_pages; /* the bump allocator's watermark */
+	uint32_t freelist_head;
 	uint32_t symbol_count;
-	uint64_t reader_epoch;                     /* bumped each commit */
-	uint32_t user_meta_len;                    /* bytes used in user_meta */
-	uint8_t user_meta[CANDLEDB_META_CAPACITY]; /* [u16 klen][u16 vlen][key][val]... */
-	uint8_t reserved[CANDLEDB_PAGE_SIZE - 8 - 8 - 8 - 4 - 4 - 8 - 4 - CANDLEDB_META_CAPACITY - 4];
-	uint32_t crc32; /* CRC of bytes [0 .. PAGE_SIZE-4) */
-} MetaPage;
+	uint64_t reader_epoch; /* legacy field maintained for v7; the engine uses txn_id */
+	uint32_t user_meta_len;
+	uint8_t user_meta[CDB_META_CAPACITY]; /* [u16 klen][u16 vlen][key][value]... */
+	uint8_t reserved[CDB_PAGE_SIZE - 44 - CDB_META_CAPACITY - 4];
+	uint32_t crc32; /* of bytes [0, PAGE_CRC_OFF) */
+} meta_page;
 
-/* Symbol directory slot. Open-addressed hash. */
-typedef struct SymDirSlot
+_Static_assert(sizeof(meta_page) == CDB_PAGE_SIZE, "a meta page is a page");
+_Static_assert(offsetof(meta_page, user_meta) == 44, "the meta page's layout is the format's");
+_Static_assert(offsetof(meta_page, crc32) == PAGE_CRC_OFF, "the meta page's checksum is the page's");
+
+/* A symbol directory slot: an open-addressed hash over the reserved pages. */
+typedef struct symdir_slot
 {
 	uint64_t symbol;
 	uint32_t root_page;
-	uint32_t _pad;
-} SymDirSlot;
+	uint32_t pad;
+} symdir_slot;
 
-/* Free-list page: header + array of u32 page ids */
-typedef struct FreelistPage
+_Static_assert(sizeof(symdir_slot) == 16, "a directory slot is 16 bytes");
+
+enum
 {
-	uint32_t next_page; /* INVALID if last */
-	uint32_t count;     /* entries used in `pages[]` */
-	uint8_t _pad[8];
-	/* uint32_t pages[ (PAGE_SIZE - 16) / 4 ] follows */
-} FreelistPage;
+	SYMDIR_SLOTS_PER_PAGE = PAGE_BODY / 16,
+	SYMDIR_TOTAL_SLOTS = CDB_SYMDIR_PAGES * SYMDIR_SLOTS_PER_PAGE
+};
 
-#define FREELIST_CAPACITY ((CDB_PAGE_BODY - sizeof(FreelistPage)) / sizeof(uint32_t))
+/* A dropped symbol leaves a tombstone: clearing its slot would cut the probe chain of any symbol that collided with
+   it. */
+static const uint32_t SYMDIR_TOMBSTONE = UINT32_C(0xFFFFFFFF);
 
-/* Skip-list index node — packed into "node pages" */
-typedef struct SkipNode
+/* A free-list page: this header, then count page ids. */
+typedef struct freelist_header
 {
-	uint64_t first_time; /* min time of pointed-to leaf */
-	uint32_t first_seq;  /* seq of that leaf's first record */
-	uint32_t leaf_page;  /* INVALID for unused slot */
-	uint8_t level;       /* tower height 1..MAX_LEVEL */
-	uint8_t _pad[3];
-	uint64_t forward[CANDLEDB_MAX_LEVEL]; /* node_ref values; 0 = nil */
-} SkipNode;
+	uint32_t next_page; /* CDB_INVALID_PAGE when last */
+	uint32_t count;
+	uint8_t pad[8];
+} freelist_header;
 
-#define NODE_PAGE_HDR_SIZE 16u
-#define NODE_PAGE_CAPACITY ((CDB_PAGE_BODY - NODE_PAGE_HDR_SIZE) / sizeof(SkipNode))
-
-typedef struct NodePageHeader
+enum
 {
-	uint32_t used_count;     /* slots [1..used_count] are valid; slot 0 reserved */
-	uint32_t next_node_page; /* chain of node pages with free space (not used in v1) */
-	uint8_t _pad[8];
-	/* SkipNode nodes[NODE_PAGE_CAPACITY] follows; we use 1-based indexing so slot 0 is unused */
-} NodePageHeader;
+	FREELIST_CAPACITY = (PAGE_BODY - 16) / 4
+};
 
-/*-- node_ref encoding: hi 40 bits = page_id, lo 24 bits = slot (1-based; 0 = nil) --*/
-#define NODE_REF(page, slot) (((uint64_t)(page) << 24) | (uint64_t)(slot))
-#define NODE_REF_PAGE(r) ((uint32_t)((r) >> 24))
-#define NODE_REF_SLOT(r) ((uint32_t)((r) & 0xFFFFFFu))
-#define NODE_REF_NIL 0ULL
+_Static_assert(sizeof(freelist_header) == 16, "a free-list header is 16 bytes");
 
-/* SymbolRoot page (one per symbol) */
-typedef struct SymbolRootPage
+/* A node page: this header, then skip-list nodes of NODE_SIZE bytes in slots 1 to NODE_PAGE_CAPACITY. A node is
+   packed - its u64s lie unaligned - so it is read and written field by field. */
+typedef struct node_page_header
+{
+	uint32_t used_count;     /* slots [1, used_count] are taken */
+	uint32_t next_node_page; /* the symbol's node pages, chained, so a drop can free them */
+	uint8_t pad[8];
+} node_page_header;
+
+_Static_assert(sizeof(node_page_header) == 16, "a node page header is 16 bytes");
+
+enum
+{
+	NODE_FIRST_TIME = 0, /* u64: the first time of the leaf it points at */
+	NODE_FIRST_SEQ = 8,  /* u32: that leaf's first seq */
+	NODE_LEAF_PAGE = 12, /* u32: the leaf; CDB_INVALID_PAGE once unlinked */
+	NODE_LEVEL = 16,     /* u8: its tower's height, 1 to CDB_MAX_LEVEL */
+	NODE_FORWARD = 20,   /* u64[CDB_MAX_LEVEL]: node refs, 0 for none */
+	NODE_SIZE = 148,
+	NODE_PAGE_HDR = 16,
+	NODE_PAGE_CAPACITY = (PAGE_BODY - NODE_PAGE_HDR) / NODE_SIZE
+};
+
+_Static_assert(NODE_FORWARD + 8 * CDB_MAX_LEVEL == NODE_SIZE, "a node is its fields");
+_Static_assert(NODE_PAGE_HDR + NODE_PAGE_CAPACITY * NODE_SIZE <= PAGE_BODY, "a node page stops at the checksum");
+
+/* A symbol's root page. */
+typedef struct root_page
 {
 	uint64_t symbol;
 	uint64_t min_time; /* UINT64_MAX when empty */
 	uint64_t max_time; /* 0 when empty */
 	uint64_t record_count;
 	uint64_t leaf_count;
-	uint32_t first_leaf; /* INVALID when empty */
+	uint32_t first_leaf; /* CDB_INVALID_PAGE when empty */
 	uint32_t last_leaf;
-	uint8_t current_max_level; /* current tallest in-use level */
-	uint8_t _pad[3];
+	uint8_t current_max_level; /* the tallest level in use */
+	uint8_t pad[3];
 	uint32_t rng_state;
-	uint32_t current_node_page;                /* node page currently being packed (INVALID = none) */
-	uint32_t record_size;                      /* 0 = variable-width, else fixed columnar leaves */
-	uint64_t head_forward[CANDLEDB_MAX_LEVEL]; /* sentinel head's forward refs */
-											   /* pad to PAGE_SIZE */
-} SymbolRootPage;
+	uint32_t current_node_page; /* the node page being filled, or CDB_INVALID_PAGE */
+	uint32_t record_size;       /* 0: variable-width; else the fixed columnar layout */
+	uint64_t head_forward[CDB_MAX_LEVEL];
+} root_page;
 
-/* Leaf page header.
- *
- * Variable-width leaves: slot dir grows up after the header, value heap
- * grows down from CDB_PAGE_BODY.
- *
- * Fixed-width leaves (record_size != 0): three columnar arrays of fixed
- * capacity, so a range read is one memcpy out of the payload column and
- * there is no per-record slot to store.
- *   times[cap] | seqs[cap] | payloads[cap * record_size]
- *
- * The header is padded to 64 bytes so those arrays stay naturally aligned.
- */
-typedef struct LeafHeader
+_Static_assert(sizeof(root_page) == 192, "a root page's header is 192 bytes");
+_Static_assert(offsetof(root_page, head_forward) == 64, "the root page's layout is the format's");
+
+/* A leaf's header. A variable-width leaf (record_size 0) follows it with a slot directory growing up and a value heap
+   growing down from PAGE_BODY; a fixed-width one with three columns of fixed capacity - times, seqs, payloads - and no
+   slots, so a range read is one copy out of the payload column. */
+typedef struct leaf_header
 {
 	uint64_t symbol;
 	uint64_t min_time;
@@ -303,500 +138,566 @@ typedef struct LeafHeader
 	uint32_t value_heap_bottom; /* variable-width only */
 	uint32_t prev_leaf;
 	uint32_t next_leaf;
-	uint64_t skiplist_node_ref; /* node_ref of this leaf's index entry */
+	uint64_t skiplist_node_ref; /* this leaf's index node */
 	uint32_t record_size;
-	uint8_t _pad[12];
-} LeafHeader;
+	uint8_t pad[12];
+} leaf_header;
 
-typedef struct LeafSlot
+_Static_assert(sizeof(leaf_header) == 64, "a leaf header is 64 bytes, keeping the columns after it aligned");
+
+/* A variable-width leaf's slot: packed, 20 bytes, read and written field by field. */
+enum
 {
-	uint64_t time;
-	uint32_t seq;          /* tiebreaker for equal timestamps */
-	uint32_t value_offset; /* byte offset within page */
-	uint16_t value_len;
-	uint16_t _pad;
-} LeafSlot;
+	LEAF_HDR = 64,
+	SLOT_TIME = 0,    /* u64 */
+	SLOT_SEQ = 8,     /* u32 */
+	SLOT_OFFSET = 12, /* u32: the value's offset in the page */
+	SLOT_LEN = 16,    /* u16: its length */
+	SLOT_SIZE = 20,
+	/* The least a fixed-width leaf must hold, which bounds the record size a symbol declares. */
+	FIXED_MIN_ROWS = 4,
+	/* Node refs: the page in the high 40 bits, the 1-based slot in the low 24. */
+	NODE_REF_SLOT_BITS = 24
+};
 
-#pragma pack(pop)
+_Static_assert(LEAF_HDR + ((PAGE_BODY - LEAF_HDR) / (12 + 1)) * (12 + 1) <= PAGE_BODY,
+               "a fixed leaf of 1-byte records");
+_Static_assert(LEAF_HDR + ((PAGE_BODY - LEAF_HDR) / (12 + CDB_MAX_RECORD_SIZE)) * (12 + CDB_MAX_RECORD_SIZE) <=
+                   PAGE_BODY,
+               "a fixed leaf of the largest records");
+_Static_assert((PAGE_BODY - LEAF_HDR) / (12 + CDB_MAX_RECORD_SIZE) >= FIXED_MIN_ROWS,
+               "the largest record size leaves room for the least rows");
 
-#define LEAF_SLOT_SIZE (sizeof(LeafSlot))
-#define LEAF_HDR_SIZE (sizeof(LeafHeader))
+static const uint64_t NODE_REF_NIL = 0;
 
-/* Fixed-width leaf geometry. */
-#define LEAF_FIXED_STRIDE(R) (8u + 4u + (uint32_t)(R))
-#define LEAF_FIXED_CAP(R) ((uint32_t)((CDB_PAGE_BODY - (uint32_t)LEAF_HDR_SIZE) / LEAF_FIXED_STRIDE(R)))
-
-/* Largest record_size that still fits a useful number of rows per leaf. */
-#define LEAF_FIXED_MAX_REC 16384u
-
-CDB_STATIC_ASSERT(sizeof(MetaPage) == CANDLEDB_PAGE_SIZE, meta_page_size);
-CDB_STATIC_ASSERT(sizeof(LeafHeader) == 64, leaf_header_size);
-CDB_STATIC_ASSERT(sizeof(LeafSlot) == 20, leaf_slot_size);
-CDB_STATIC_ASSERT(sizeof(SkipNode) == 148, skip_node_size);
-CDB_STATIC_ASSERT(sizeof(SymDirSlot) == 16, symdir_slot_size);
-/* The fixed layout casts uint64_t/uint32_t at these offsets. */
-CDB_STATIC_ASSERT(sizeof(LeafHeader) % 8 == 0, leaf_header_aligned);
-CDB_STATIC_ASSERT(NODE_PAGE_HDR_SIZE + NODE_PAGE_CAPACITY * sizeof(SkipNode) <= CDB_PAGE_BODY, node_page_fits);
-CDB_STATIC_ASSERT(sizeof(FreelistPage) + FREELIST_CAPACITY * sizeof(uint32_t) <= CDB_PAGE_BODY, freelist_fits);
-CDB_STATIC_ASSERT(LEAF_HDR_SIZE + LEAF_FIXED_CAP(1) * LEAF_FIXED_STRIDE(1) <= CDB_PAGE_BODY, fixed_leaf_fits_min);
-CDB_STATIC_ASSERT(LEAF_HDR_SIZE + LEAF_FIXED_CAP(LEAF_FIXED_MAX_REC) * LEAF_FIXED_STRIDE(LEAF_FIXED_MAX_REC) <=
-                      CDB_PAGE_BODY,
-                  fixed_leaf_fits_max);
-
-/* Total order on the (time, seq) part of the primary key. */
-static int key_cmp(uint64_t t1, uint32_t s1, uint64_t t2, uint32_t s2)
+/* The iterator's chunk. */
+enum
 {
-	if (t1 != t2) return t1 < t2 ? -1 : 1;
-	if (s1 != s2) return s1 < s2 ? -1 : 1;
+	ITER_CHUNK_RECS = 1024,
+	ITER_CHUNK_BYTES = 256 * 1024,
+	ITER_REC_HDR = 24, /* u64 symbol, u64 time, u32 seq, u32 len */
+	/* A chunk is filled while it holds less than ITER_CHUNK_BYTES, so it never holds more than that and one record. */
+	ITER_CHUNK_CAP = ITER_CHUNK_BYTES + ITER_REC_HDR + 65536
+};
+
+/* ---- Bytes as values ---------------------------------------------------------------------------------------- */
+
+static uint64_t get_u64(const uint8_t* p)
+{
+	uint64_t v;
+	memcpy(&v, p, 8);
+	return v;
+}
+
+static uint32_t get_u32(const uint8_t* p)
+{
+	uint32_t v;
+	memcpy(&v, p, 4);
+	return v;
+}
+
+static uint16_t get_u16(const uint8_t* p)
+{
+	uint16_t v;
+	memcpy(&v, p, 2);
+	return v;
+}
+
+static void put_u64(uint8_t* p, uint64_t v)
+{
+	memcpy(p, &v, 8);
+}
+
+static void put_u32(uint8_t* p, uint32_t v)
+{
+	memcpy(p, &v, 4);
+}
+
+static void put_u16(uint8_t* p, uint16_t v)
+{
+	memcpy(p, &v, 2);
+}
+
+static uint64_t mix64(uint64_t x)
+{
+	x ^= x >> 33;
+	x *= UINT64_C(0xff51afd7ed558ccd);
+	x ^= x >> 33;
+	x *= UINT64_C(0xc4ceb9fe1a85ec53);
+	x ^= x >> 33;
+	return x;
+}
+
+static uint32_t min_u32(uint32_t a, uint32_t b)
+{
+	return a < b ? a : b;
+}
+
+/* The total order on the (time, seq) part of the key: -1, 0 or 1. */
+static int32_t key_cmp(uint64_t t1, uint32_t s1, uint64_t t2, uint32_t s2)
+{
+	if (t1 != t2)
+	{
+		return t1 < t2 ? -1 : 1;
+	}
+	if (s1 != s2)
+	{
+		return s1 < s2 ? -1 : 1;
+	}
 	return 0;
 }
 
-/*============================================================================
- * Page cache
- *============================================================================*/
-
-typedef struct CacheSlot
+static uint64_t node_ref(uint32_t page, uint32_t slot)
 {
-	uint32_t page_id; /* INVALID = empty */
-	uint32_t pin_count;
-	uint64_t last_used;
+	return ((uint64_t)page << NODE_REF_SLOT_BITS) | (uint64_t)slot;
+}
+
+static uint32_t node_ref_page(uint64_t ref)
+{
+	return (uint32_t)(ref >> NODE_REF_SLOT_BITS);
+}
+
+static uint32_t node_ref_slot(uint64_t ref)
+{
+	return (uint32_t)(ref & UINT64_C(0xFFFFFF));
+}
+
+static uint64_t node_first_time(const uint8_t* node)
+{
+	return get_u64(node + NODE_FIRST_TIME);
+}
+
+static uint32_t node_first_seq(const uint8_t* node)
+{
+	return get_u32(node + NODE_FIRST_SEQ);
+}
+
+static uint32_t node_leaf(const uint8_t* node)
+{
+	return get_u32(node + NODE_LEAF_PAGE);
+}
+
+/* The node's tower height, held to what a node has room for. */
+static uint32_t node_level(const uint8_t* node)
+{
+	uint32_t level = node[NODE_LEVEL];
+	return level < CDB_MAX_LEVEL ? level : CDB_MAX_LEVEL;
+}
+
+static uint64_t node_forward(const uint8_t* node, uint32_t level)
+{
+	CDB_CHECK(level < CDB_MAX_LEVEL);
+	return get_u64(node + NODE_FORWARD + (size_t)8 * level);
+}
+
+static void node_set_forward(uint8_t* node, uint32_t level, uint64_t ref)
+{
+	CDB_CHECK(level < CDB_MAX_LEVEL);
+	put_u64(node + NODE_FORWARD + (size_t)8 * level, ref);
+}
+
+static void node_set_key(uint8_t* node, uint64_t first_time, uint32_t first_seq)
+{
+	put_u64(node + NODE_FIRST_TIME, first_time);
+	put_u32(node + NODE_FIRST_SEQ, first_seq);
+}
+
+/* A root's tallest level, held to [1, CDB_MAX_LEVEL]. */
+static uint32_t root_levels(const root_page* root)
+{
+	uint32_t level = root->current_max_level;
+	if (level < 1)
+	{
+		return 1;
+	}
+	return level < CDB_MAX_LEVEL ? level : CDB_MAX_LEVEL;
+}
+
+/* ---- The handle --------------------------------------------------------------------------------------------- */
+
+typedef struct cache_slot
+{
 	uint8_t* bytes;
+	uint32_t page_id; /* CDB_INVALID_PAGE: empty */
+	uint32_t pin_count;
 	bool dirty;
 	bool valid;
-	bool fresh; /* true if page_id was allocated by the current
-	             * transaction (page_pin_zero set it). Only such
-	             * pages are safe to dirty-spill mid-txn, because
-	             * they have no valid on-disk predecessor that a
-	             * rollback would need to restore. */
-} CacheSlot;
+	/* Beyond the committed watermark. A recycled page may still belong to the committed tree or free list. */
+	bool fresh;
+} cache_slot;
 
-struct CandleDB
+struct cdb_db
 {
-	cdb_fd_t fd;
-	uint64_t file_size; /* bytes */
-	uint32_t cache_capacity;
-	CacheSlot* slots;
-	uint8_t* storage; /* aligned cap * PAGE_SIZE */
-	uint32_t* ht;     /* open-addressing: page_id -> slot_idx */
-	uint32_t ht_mask;
-	uint64_t clock;
-	uint32_t clock_hand;
-
-	/* Every page read/write, fsync and file lock goes through here. Always
-	 * &candledb_internal_io_os except while a test has a wrapper installed;
-	 * see candledb_internal.h. */
-	const CandleDB_IoOps* io;
-
-	/* meta */
-	MetaPage meta_buf[2];
-	int active_meta; /* 0 or 1 */
+	size_t size; /* the block's, as cdb_db_size gave it */
+	cdb_host host;
+	cdb_file file;
+	bool file_open;
 	bool readonly;
-
-	/* stats */
+	bool crc_hw; /* the processor has the CRC-32C instruction: cdb_crc32c_hw_present, asked once as the store opens */
+	bool in_txn;
+	size_t shared_locks;
+	uint32_t cache_capacity;
+	cache_slot* slots;
+	uint8_t* storage; /* cache_capacity pages */
+	uint32_t* ht;     /* page id to slot, open addressing, ht_mask + 1 entries */
+	uint32_t ht_mask;
+	uint64_t* flush_keys; /* cache_capacity of (page << 32) | slot, sorted for a flush */
+	uint8_t* scratch;     /* a page: compaction, formatting, the blank check, backup */
+	uint32_t clock_hand;
+	uint32_t active_meta; /* 0 or 1 */
 	uint64_t cache_hits;
 	uint64_t cache_misses;
-	uint64_t cache_spills; /* dirty evictions written early */
-
-	/* current write transaction (single-writer) */
-	bool in_txn;
-	uint32_t* txn_allocated; /* page ids allocated this txn */
-	uint32_t txn_allocated_count;
-	uint32_t txn_allocated_cap;
-	/* On commit, all dirty pages get flushed; meta is then flipped. */
-	/* On rollback, allocated pages are returned to the freelist and
-	   any dirty cache slots are evicted (since their content is the
-	   half-applied txn). */
-
-	/* Scratch buffer reused by leaf_compact (avoids per-split malloc). */
-	uint8_t* scratch_page;
-
-	/* Set whenever cache_evict fails to find a victim (all slots pinned
-	 * or dirty). The current transaction can no longer make progress;
-	 * candledb_write / candledb_truncate_before convert this into a
-	 * CANDLEDB_FULL return after rolling back. Reset on txn_begin. */
-	bool cache_oom;
-
-	CandleDB_Error last_error;
-
-	/* Bumped by every recorded failure. A reader that only sees NULL or
-	 * "not found" from a helper (the iterator, read_range) compares it to
-	 * tell a damaged or unreadable page from the end of the data. */
+	uint64_t cache_spills;
+	cdb_diagnostic last;
+	/* Bumped by every recorded failure, so a helper that answers only "nothing" - a scan's positioning - can be told
+	   from one that stopped at a page it could not read. */
 	uint64_t err_gen;
+	meta_page meta[2];
+	meta_page meta_read[2]; /* what a refresh reads the file's meta pages into */
 };
 
-/*============================================================================
- * Error reporting
- *============================================================================*/
+/* ---- Errors ------------------------------------------------------------------------------------------------- */
 
-static int os_last_error(void)
+/* Records a failure for cdb_db_last_error and the caller's dd_error: its status, the page and the host's system code
+   where there are ones, and what failed. Returns status. */
+static dd_status note(cdb_db* db, dd_status status, uint32_t page, uint32_t os_error, const char* what)
 {
-#ifdef _WIN32
-	return (int)GetLastError();
-#else
-	return errno;
-#endif
-}
-
-static CandleDB_Status set_err(CandleDB* db, CandleDB_Status st, int os_err, uint64_t page, const char* msg)
-{
-	if (db)
+	char text[256];
+	if (page != CDB_INVALID_PAGE && os_error != 0)
 	{
-		db->last_error.status = st;
-		db->last_error.os_error = os_err;
-		db->last_error.page = page;
-		snprintf(db->last_error.message, sizeof(db->last_error.message), "%s", msg);
-		db->err_gen++;
+		(void)snprintf(text, sizeof text, "page %" PRIu32 ": %s (system error %" PRIu32 ")", page, what, os_error);
 	}
-	return st;
-}
-
-/*============================================================================
- * Paths
- *
- * Paths are UTF-8 on every platform. Windows needs them as UTF-16; the ANSI
- * file APIs would read UTF-8 bytes in the process code page and miss any
- * file whose name is not plain ASCII. A string that is not valid UTF-8 is
- * passed to the ANSI API unchanged, so callers that still hand in
- * code-page paths keep working.
- *============================================================================*/
-
-#ifdef _WIN32
-static HANDLE path_create_file(const char* path, DWORD access, DWORD creation)
-{
-	const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-	int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-	if (n <= 0) return CreateFileA(path, access, share, NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL);
-	wchar_t* wide = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
-	if (!wide)
+	else if (page != CDB_INVALID_PAGE)
 	{
-		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-		return INVALID_HANDLE_VALUE;
+		(void)snprintf(text, sizeof text, "page %" PRIu32 ": %s", page, what);
 	}
-	MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, n);
-	HANDLE h = CreateFileW(wide, access, share, NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL);
-	DWORD err = GetLastError();
-	free(wide);
-	SetLastError(err);
-	return h;
-}
-
-static bool same_file(HANDLE a, HANDLE b)
-{
-#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
-	/* 128-bit ids: ReFS does not keep the 64-bit index below unique. */
-	FILE_ID_INFO ia, ib;
-	if (GetFileInformationByHandleEx(a, FileIdInfo, &ia, sizeof(ia)) &&
-	    GetFileInformationByHandleEx(b, FileIdInfo, &ib, sizeof(ib)))
-		return ia.VolumeSerialNumber == ib.VolumeSerialNumber && memcmp(&ia.FileId, &ib.FileId, sizeof(ia.FileId)) == 0;
-#endif
-	BY_HANDLE_FILE_INFORMATION fa, fb;
-	return GetFileInformationByHandle(a, &fa) && GetFileInformationByHandle(b, &fb) &&
-	       fa.dwVolumeSerialNumber == fb.dwVolumeSerialNumber && fa.nFileIndexHigh == fb.nFileIndexHigh &&
-	       fa.nFileIndexLow == fb.nFileIndexLow;
-}
-#endif
-
-/*============================================================================
- * I/O helpers
- *
- * io_read / io_write / io_fsync / file_lock / file_unlock dispatch through
- * db->io so a test can install a wrapper; the *_os functions below are the
- * real implementations and the installed default.
- *============================================================================*/
-
-static CandleDB_Status io_read_os(CandleDB* db, uint32_t page_id, void* buf)
-{
-	uint64_t off = (uint64_t)page_id * CANDLEDB_PAGE_SIZE;
-#ifdef _WIN32
-	OVERLAPPED ov = {0};
-	ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
-	ov.OffsetHigh = (DWORD)(off >> 32);
-	DWORD got = 0;
-	if (!ReadFile(db->fd, buf, CANDLEDB_PAGE_SIZE, &got, &ov))
+	else if (os_error != 0)
 	{
-		if (GetLastError() == ERROR_HANDLE_EOF)
-		{
-			memset(buf, 0, CANDLEDB_PAGE_SIZE);
-			return CANDLEDB_OK;
-		}
-		return set_err(db, CANDLEDB_ERROR, os_last_error(), page_id, "page read failed");
-	}
-	if (got < CANDLEDB_PAGE_SIZE) memset((uint8_t*)buf + got, 0, CANDLEDB_PAGE_SIZE - got);
-#else
-	ssize_t n = pread(db->fd, buf, CANDLEDB_PAGE_SIZE, (off_t)off);
-	if (n < 0) return set_err(db, CANDLEDB_ERROR, os_last_error(), page_id, "page read failed");
-	if ((size_t)n < CANDLEDB_PAGE_SIZE) memset((uint8_t*)buf + n, 0, CANDLEDB_PAGE_SIZE - (size_t)n);
-#endif
-	return CANDLEDB_OK;
-}
-
-static CandleDB_Status io_write_os(CandleDB* db, uint32_t page_id, const void* buf)
-{
-	uint64_t off = (uint64_t)page_id * CANDLEDB_PAGE_SIZE;
-#ifdef _WIN32
-	OVERLAPPED ov = {0};
-	ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
-	ov.OffsetHigh = (DWORD)(off >> 32);
-	DWORD wrote = 0;
-	if (!WriteFile(db->fd, buf, CANDLEDB_PAGE_SIZE, &wrote, &ov))
-		return set_err(db, CANDLEDB_ERROR, os_last_error(), page_id, "page write failed");
-	if (wrote != CANDLEDB_PAGE_SIZE) return set_err(db, CANDLEDB_ERROR, 0, page_id, "short page write");
-#else
-	ssize_t n = pwrite(db->fd, buf, CANDLEDB_PAGE_SIZE, (off_t)off);
-	if (n != (ssize_t)CANDLEDB_PAGE_SIZE)
-		return set_err(db, CANDLEDB_ERROR, os_last_error(), page_id, "page write failed");
-#endif
-	uint64_t needed = off + CANDLEDB_PAGE_SIZE;
-	if (needed > db->file_size) db->file_size = needed;
-	return CANDLEDB_OK;
-}
-
-static CandleDB_Status io_fsync_os(CandleDB* db)
-{
-#ifdef _WIN32
-	if (FlushFileBuffers(db->fd)) return CANDLEDB_OK;
-#else
-	if (fdatasync(db->fd) == 0) return CANDLEDB_OK;
-#endif
-	return set_err(db, CANDLEDB_ERROR, os_last_error(), CANDLEDB_INVALID_PAGE, "fsync failed");
-}
-
-/* An installed table may fail without describing why; record it here so
- * last_error and err_gen always see every failed read, write and fsync. */
-static CandleDB_Status io_noted(CandleDB* db, uint64_t gen, CandleDB_Status st, uint64_t page, const char* msg)
-{
-	if (st != CANDLEDB_OK && db->err_gen == gen) set_err(db, st, 0, page, msg);
-	return st;
-}
-
-static CandleDB_Status io_read(CandleDB* db, uint32_t page_id, void* buf)
-{
-	uint64_t gen = db->err_gen;
-	return io_noted(db, gen, db->io->read(db, page_id, buf), page_id, "page read failed");
-}
-
-static CandleDB_Status io_write(CandleDB* db, uint32_t page_id, const void* buf)
-{
-	uint64_t gen = db->err_gen;
-	return io_noted(db, gen, db->io->write(db, page_id, buf), page_id, "page write failed");
-}
-
-static CandleDB_Status io_fsync(CandleDB* db)
-{
-	uint64_t gen = db->err_gen;
-	return io_noted(db, gen, db->io->fsync(db), CANDLEDB_INVALID_PAGE, "fsync failed");
-}
-
-/* Forward decl: needed by db_refresh_meta below. */
-static void ht_remove(CandleDB* db, uint32_t page_id);
-
-/*============================================================================
- * File range locks for multi-process safety
- *
- * We reserve a single byte region in the file at CDB_LOCK_OFFSET (well
- * past any real data — 1 TiB) used for two purposes:
- *
- *   - Exclusive writer lock: held by candledb_write / truncate_before for
- *     the full transaction. Blocks other writers in other processes.
- *   - Shared reader lock: held by read APIs for the duration of one call.
- *     Blocks during another writer's commit, but otherwise concurrent.
- *============================================================================*/
-
-#define CDB_LOCK_OFFSET ((uint64_t)1 << 40)
-#define CDB_LOCK_LEN 1u
-
-static CandleDB_Status file_lock_os(CandleDB* db, bool exclusive)
-{
-#ifdef _WIN32
-	OVERLAPPED ov = {0};
-	ov.Offset = (DWORD)(CDB_LOCK_OFFSET & 0xFFFFFFFFu);
-	ov.OffsetHigh = (DWORD)(CDB_LOCK_OFFSET >> 32);
-	DWORD flags = exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0;
-	if (!LockFileEx(db->fd, flags, 0, CDB_LOCK_LEN, 0, &ov))
-		return set_err(db, CANDLEDB_ERROR, os_last_error(), CANDLEDB_INVALID_PAGE,
-		               exclusive ? "exclusive file lock failed" : "shared file lock failed");
-	return CANDLEDB_OK;
-#else
-	struct flock fl;
-	fl.l_type = exclusive ? F_WRLCK : F_RDLCK;
-	fl.l_whence = SEEK_SET;
-	fl.l_start = (off_t)CDB_LOCK_OFFSET;
-	fl.l_len = CDB_LOCK_LEN;
-	fl.l_pid = 0;
-#ifdef F_OFD_SETLKW
-	if (fcntl(db->fd, F_OFD_SETLKW, &fl) == 0) return CANDLEDB_OK;
-#endif
-	if (fcntl(db->fd, F_SETLKW, &fl) == 0) return CANDLEDB_OK;
-	return set_err(db, CANDLEDB_ERROR, os_last_error(), CANDLEDB_INVALID_PAGE,
-	               exclusive ? "exclusive file lock failed" : "shared file lock failed");
-#endif
-}
-
-static void file_unlock_os(CandleDB* db)
-{
-#ifdef _WIN32
-	OVERLAPPED ov = {0};
-	ov.Offset = (DWORD)(CDB_LOCK_OFFSET & 0xFFFFFFFFu);
-	ov.OffsetHigh = (DWORD)(CDB_LOCK_OFFSET >> 32);
-	UnlockFileEx(db->fd, 0, CDB_LOCK_LEN, 0, &ov);
-#else
-	struct flock fl;
-	fl.l_type = F_UNLCK;
-	fl.l_whence = SEEK_SET;
-	fl.l_start = (off_t)CDB_LOCK_OFFSET;
-	fl.l_len = CDB_LOCK_LEN;
-	fl.l_pid = 0;
-#ifdef F_OFD_SETLK
-	if (fcntl(db->fd, F_OFD_SETLK, &fl) == 0) return;
-#endif
-	fcntl(db->fd, F_SETLK, &fl);
-#endif
-}
-
-const CandleDB_IoOps candledb_internal_io_os = {io_read_os,   io_write_os,    io_fsync_os,
-                                                file_lock_os, file_unlock_os, NULL};
-
-const CandleDB_IoOps* candledb_internal_set_io(CandleDB* db, const CandleDB_IoOps* ops)
-{
-	if (!db) return NULL;
-	const CandleDB_IoOps* prev = db->io;
-	db->io = ops ? ops : &candledb_internal_io_os;
-	return prev;
-}
-
-void* candledb_internal_io_ctx(CandleDB* db)
-{
-	return db ? db->io->ctx : NULL;
-}
-
-static CandleDB_Status file_lock(CandleDB* db, bool exclusive)
-{
-	uint64_t gen = db->err_gen;
-	return io_noted(db, gen, db->io->lock(db, exclusive), CANDLEDB_INVALID_PAGE,
-	                exclusive ? "exclusive file lock failed" : "shared file lock failed");
-}
-
-static void file_unlock(CandleDB* db)
-{
-	db->io->unlock(db);
-}
-
-static CandleDB_Status meta_validate(const MetaPage* m)
-{
-	if (m->magic != CANDLEDB_MAGIC) return CANDLEDB_CORRUPT;
-	uint32_t want = crc32_compute(m, sizeof(MetaPage) - sizeof(uint32_t));
-	if (m->crc32 != want) return CANDLEDB_CORRUPT;
-	return CANDLEDB_OK;
-}
-
-/* Re-read both meta pages from disk and pick the one with the higher
- * valid txn_id. If active_meta changed (another writer committed),
- * invalidate all clean unpinned cache slots since their content may
- * be stale. Dirty/pinned slots are left alone (only the writer mutates
- * them, and the writer already holds the exclusive lock when calling). */
-static CandleDB_Status db_refresh_meta(CandleDB* db)
-{
-	MetaPage a, b;
-	if (io_read(db, CANDLEDB_META_A_PAGE, &a) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (io_read(db, CANDLEDB_META_B_PAGE, &b) != CANDLEDB_OK) return CANDLEDB_ERROR;
-
-	int new_active;
-	uint64_t new_txn;
-	bool va = meta_validate(&a) == CANDLEDB_OK;
-	bool vb = meta_validate(&b) == CANDLEDB_OK;
-	if (!va && !vb) return set_err(db, CANDLEDB_CORRUPT, 0, CANDLEDB_INVALID_PAGE, "no valid meta page");
-	if (va && vb)
-	{
-		new_active = (a.txn_id >= b.txn_id) ? 0 : 1;
+		(void)snprintf(text, sizeof text, "%s (system error %" PRIu32 ")", what, os_error);
 	}
 	else
 	{
-		new_active = va ? 0 : 1;
+		(void)snprintf(text, sizeof text, "%s", what);
 	}
-	new_txn = (new_active == 0) ? a.txn_id : b.txn_id;
-
-	if (new_txn == db->meta_buf[db->active_meta].txn_id && new_active == db->active_meta)
-	{
-		/* No change */
-		return CANDLEDB_OK;
-	}
-	db->meta_buf[0] = a;
-	db->meta_buf[1] = b;
-	db->active_meta = new_active;
-
-	/* Invalidate clean, unpinned cache slots — their on-disk content
-	 * may have been overwritten by another process's commit. */
-	for (uint32_t i = 0; i < db->cache_capacity; i++)
-	{
-		CacheSlot* s = &db->slots[i];
-		if (!s->valid) continue;
-		if (s->pin_count > 0) continue;
-		if (s->dirty) continue;
-		ht_remove(db, s->page_id);
-		s->valid = false;
-		s->page_id = CANDLEDB_INVALID_PAGE;
-	}
-	return CANDLEDB_OK;
+	(void)dd_fail(&db->last.error, status, dd_string_cstr(text));
+	db->last.page = page;
+	db->last.os_error = os_error;
+	db->err_gen += 1;
+	return status;
 }
 
-/*============================================================================
- * Page cache
- *============================================================================*/
-
-#define HT_EMPTY 0xFFFFFFFFu
-
-/* Stamp the trailer and write. Every data page goes out through here so
- * there is exactly one place that can forget the checksum. */
-static CandleDB_Status page_write_checked(CandleDB* db, uint32_t page_id, uint8_t* bytes)
+/* Ends a public call: a failure fills the caller's error with what the call recorded or, when it recorded nothing - a
+   key that is not there, a buffer too small - with its status's name. Returns status. */
+static dd_status finish(cdb_db* db, uint64_t gen, dd_status status, dd_error* error)
 {
-	uint32_t crc = crc32_compute(bytes, CDB_PAGE_BODY);
-	memcpy(bytes + CDB_PAGE_CRC_OFF, &crc, 4);
+	if (status == DD_OK || error == NULL)
+	{
+		return status;
+	}
+	if (db->err_gen != gen)
+	{
+		*error = db->last.error;
+		error->status = status;
+	}
+	else
+	{
+		(void)dd_fail(error, status, dd_status_name(status));
+	}
+	return status;
+}
+
+/* What a failed pin recorded: a read's failure, a checksum's, or a full cache's. */
+static dd_status pin_failure(const cdb_db* db)
+{
+	return db->last.error.status != DD_OK ? db->last.error.status : DD_IO;
+}
+
+static uint32_t host_os_error(const cdb_db* db)
+{
+	return db->host.os_error != NULL ? db->host.os_error(db->host.ctx, &db->file) : 0;
+}
+
+/* ---- I/O through the host ----------------------------------------------------------------------------------- */
+
+/* Only the interrupted-format check may zero-pad a short read. */
+static dd_status io_read(cdb_db* db, uint32_t page_id, uint8_t* buf, bool allow_short)
+{
+	uint64_t offset = (uint64_t)page_id * CDB_PAGE_SIZE;
+	size_t got = 0;
+	dd_status s = db->file.reader.read_at(db->file.reader.ctx, offset, dd_slice_u8_make(buf, CDB_PAGE_SIZE), &got);
+	if (s != DD_OK)
+	{
+		return note(db, s, page_id, host_os_error(db), "page read failed");
+	}
+	CDB_CHECK(got <= CDB_PAGE_SIZE);
+	if (got < CDB_PAGE_SIZE)
+	{
+		if (!allow_short)
+		{
+			return note(db, DD_MALFORMED, page_id, 0, "the file ends inside or before this page");
+		}
+		memset(buf + got, 0, CDB_PAGE_SIZE - got);
+	}
+	return DD_OK;
+}
+
+static dd_status io_write(cdb_db* db, uint32_t page_id, const uint8_t* buf)
+{
+	uint64_t offset = (uint64_t)page_id * CDB_PAGE_SIZE;
+	dd_status s;
+	CDB_CHECK(db->file.writer.write_at != NULL);
+	s = db->file.writer.write_at(db->file.writer.ctx, offset, dd_view_u8_make(buf, CDB_PAGE_SIZE));
+	if (s != DD_OK)
+	{
+		return note(db, s, page_id, host_os_error(db), "page write failed");
+	}
+	return DD_OK;
+}
+
+static dd_status io_fsync(cdb_db* db)
+{
+	dd_status s;
+	if (db->file.writer.flush == NULL)
+	{
+		return DD_OK;
+	}
+	s = db->file.writer.flush(db->file.writer.ctx);
+	if (s != DD_OK)
+	{
+		return note(db, s, CDB_INVALID_PAGE, host_os_error(db), "flush failed");
+	}
+	return DD_OK;
+}
+
+/* The store's lock, through the host: shared for readers, exclusive for the writer. */
+static dd_status file_lock(cdb_db* db, bool exclusive)
+{
+	dd_status s;
+	if (db->shared_locks != 0)
+	{
+		if (exclusive)
+		{
+			return note(db, DD_ACCESS_DENIED, CDB_INVALID_PAGE, 0, "close this handle's blocking scans before writing");
+		}
+		if (db->shared_locks == SIZE_MAX)
+		{
+			return note(db, DD_LIMIT, CDB_INVALID_PAGE, 0, "too many shared locks on this handle");
+		}
+		db->shared_locks += 1;
+		return DD_OK;
+	}
+	s = db->host.lock(db->host.ctx, &db->file, exclusive);
+	if (s != DD_OK)
+	{
+		return note(db, s, CDB_INVALID_PAGE, host_os_error(db),
+		            exclusive ? "exclusive file lock failed" : "shared file lock failed");
+	}
+	if (!exclusive)
+	{
+		db->shared_locks = 1;
+	}
+	return DD_OK;
+}
+
+static void file_unlock(cdb_db* db)
+{
+	if (db->shared_locks != 0)
+	{
+		db->shared_locks -= 1;
+		if (db->shared_locks != 0)
+		{
+			return;
+		}
+	}
+	db->host.unlock(db->host.ctx, &db->file);
+}
+
+/* ---- Checksums and the meta pages --------------------------------------------------------------------------- */
+
+/* A page's checksum: with the processor's instruction where the store found one as it opened, or the table. */
+static uint32_t page_crc(const cdb_db* db, const uint8_t* bytes)
+{
+	dd_view_u8 body = dd_view_u8_make(bytes, PAGE_CRC_OFF);
+	return db->crc_hw ? cdb_crc32c_hw(body) : cdb_crc32c_soft(body);
+}
+
+static bool meta_valid(const cdb_db* db, const meta_page* m)
+{
+	return m->magic == CDB_MAGIC && m->crc32 == page_crc(db, (const uint8_t*)m);
+}
+
+static void ht_remove(cdb_db* db, uint32_t page_id);
+
+/* Which of two meta pages is the newer valid one: 0 or 1; false when neither is valid. */
+static bool meta_pick(const cdb_db* db, const meta_page* a, const meta_page* b, uint32_t* out)
+{
+	bool va = meta_valid(db, a);
+	bool vb = meta_valid(db, b);
+	if (!va && !vb)
+	{
+		return false;
+	}
+	if (va && vb)
+	{
+		*out = a->txn_id >= b->txn_id ? 0u : 1u;
+	}
+	else
+	{
+		*out = va ? 0u : 1u;
+	}
+	return true;
+}
+
+/* Checks the chosen meta's page count against the file's length: at least the reserved pages, no more than a page id
+   can name, and none past the file's end. */
+static dd_status meta_check_extent(cdb_db* db, uint32_t active, uint64_t size)
+{
+	uint64_t pages = db->meta_read[active].total_pages;
+	if (size == UINT64_MAX)
+	{
+		return note(db, DD_IO, CDB_INVALID_PAGE, host_os_error(db), "the file size could not be read");
+	}
+	if (pages < CDB_RESERVED_PAGES || pages > CDB_INVALID_PAGE || pages > size / CDB_PAGE_SIZE)
+	{
+		return note(db, DD_MALFORMED, active, 0, "the committed page count does not fit the file");
+	}
+	return DD_OK;
+}
+
+/* Reads both meta pages and takes the newer valid one. When another handle has committed since, the clean, unpinned
+   cache slots are dropped: another process may have rewritten what they hold. Dirty and pinned slots stay: only the
+   writer, holding the exclusive lock, has them. */
+static dd_status db_refresh_meta(cdb_db* db)
+{
+	uint32_t active = 0;
+	uint32_t i;
+	dd_status s = io_read(db, CDB_META_A_PAGE, (uint8_t*)&db->meta_read[0], false);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = io_read(db, CDB_META_B_PAGE, (uint8_t*)&db->meta_read[1], false);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	if (!meta_pick(db, &db->meta_read[0], &db->meta_read[1], &active))
+	{
+		return note(db, DD_MALFORMED, CDB_INVALID_PAGE, 0, "no valid meta page");
+	}
+	if (active == db->active_meta && db->meta_read[active].txn_id == db->meta[db->active_meta].txn_id)
+	{
+		return DD_OK;
+	}
+	/* Another handle committed: its meta is held to the file as the open's was, before a page is pinned by it. */
+	s = meta_check_extent(db, active, db->file.reader.size(db->file.reader.ctx));
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	db->meta[0] = db->meta_read[0];
+	db->meta[1] = db->meta_read[1];
+	db->active_meta = active;
+	for (i = 0; i < db->cache_capacity; ++i)
+	{
+		cache_slot* slot = &db->slots[i];
+		if (!slot->valid || slot->pin_count > 0 || slot->dirty)
+		{
+			continue;
+		}
+		ht_remove(db, slot->page_id);
+		slot->valid = false;
+		slot->page_id = CDB_INVALID_PAGE;
+	}
+	return DD_OK;
+}
+
+static meta_page* meta_active(cdb_db* db)
+{
+	return &db->meta[db->active_meta];
+}
+
+/* Counts one more step along a chain of page links, at page: false, with DD_MALFORMED recorded, once the walk has
+   taken more steps than the file has pages, which only links that loop can make it do. */
+static bool chain_step(cdb_db* db, uint64_t* steps, uint32_t page)
+{
+	*steps += 1;
+	if (*steps <= meta_active(db)->total_pages)
+	{
+		return true;
+	}
+	(void)note(db, DD_MALFORMED, page, 0, "a page chain is longer than the file (a cycle?)");
+	return false;
+}
+
+/* ---- The page cache ----------------------------------------------------------------------------------------- */
+
+static const uint32_t HT_EMPTY = UINT32_C(0xFFFFFFFF);
+
+/* Stamps the page's checksum and writes it: the one place a data page goes out. */
+static dd_status page_write_checked(cdb_db* db, uint32_t page_id, uint8_t* bytes)
+{
+	put_u32(bytes + PAGE_CRC_OFF, page_crc(db, bytes));
 	return io_write(db, page_id, bytes);
 }
 
-static CandleDB_Status page_read_checked(CandleDB* db, uint32_t page_id, uint8_t* bytes)
+static dd_status page_read_checked(cdb_db* db, uint32_t page_id, uint8_t* bytes)
 {
-	if (io_read(db, page_id, bytes) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	uint32_t stored;
-	memcpy(&stored, bytes + CDB_PAGE_CRC_OFF, 4);
-	if (stored != crc32_compute(bytes, CDB_PAGE_BODY))
-		return set_err(db, CANDLEDB_CORRUPT, 0, page_id, "page checksum mismatch");
-	return CANDLEDB_OK;
+	dd_status s = io_read(db, page_id, bytes, false);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	if (get_u32(bytes + PAGE_CRC_OFF) != page_crc(db, bytes))
+	{
+		return note(db, DD_MALFORMED, page_id, 0, "page checksum mismatch");
+	}
+	return DD_OK;
 }
 
-static uint32_t ht_probe(const CandleDB* db, uint32_t page_id)
+static uint32_t ht_home(const cdb_db* db, uint32_t page_id)
 {
-	uint32_t mask = db->ht_mask;
-	uint32_t i = (uint32_t)(mix64(page_id) & mask);
-	while (db->ht[i] != HT_EMPTY && db->slots[db->ht[i]].page_id != page_id) i = (i + 1) & mask;
+	return (uint32_t)(mix64(page_id) & db->ht_mask);
+}
+
+/* The entry holding page_id, or the empty one where it would go. */
+static uint32_t ht_probe(const cdb_db* db, uint32_t page_id)
+{
+	uint32_t i = ht_home(db, page_id);
+	while (db->ht[i] != HT_EMPTY && db->slots[db->ht[i]].page_id != page_id)
+	{
+		i = (i + 1) & db->ht_mask;
+	}
 	return i;
 }
 
-static void ht_insert(CandleDB* db, uint32_t page_id, uint32_t slot_idx)
+static void ht_insert(cdb_db* db, uint32_t page_id, uint32_t slot)
 {
-	uint32_t mask = db->ht_mask;
-	uint32_t i = (uint32_t)(mix64(page_id) & mask);
-	while (db->ht[i] != HT_EMPTY) i = (i + 1) & mask;
-	db->ht[i] = slot_idx;
-	CDB_UNUSED(page_id);
+	uint32_t i = ht_home(db, page_id);
+	while (db->ht[i] != HT_EMPTY)
+	{
+		i = (i + 1) & db->ht_mask;
+	}
+	db->ht[i] = slot;
 }
 
-static void ht_remove(CandleDB* db, uint32_t page_id)
+static void ht_remove(cdb_db* db, uint32_t page_id)
 {
 	uint32_t mask = db->ht_mask;
 	uint32_t i = ht_probe(db, page_id);
-	if (db->ht[i] == HT_EMPTY) return;
+	uint32_t j;
+	if (db->ht[i] == HT_EMPTY)
+	{
+		return;
+	}
 	db->ht[i] = HT_EMPTY;
-	/* Backward-shift to keep probe chains intact. */
-	uint32_t j = (i + 1) & mask;
+	/* Shift what follows back, keeping every probe chain intact. */
+	j = (i + 1) & mask;
 	while (db->ht[j] != HT_EMPTY)
 	{
-		uint32_t k_page = db->slots[db->ht[j]].page_id;
-		uint32_t k_home = (uint32_t)(mix64(k_page) & mask);
-		bool needs_move;
-		if (k_home <= j) needs_move = (i >= k_home && i < j);
-		else needs_move = (i >= k_home || i < j);
-		if (needs_move)
+		uint32_t home = ht_home(db, db->slots[db->ht[j]].page_id);
+		bool move = home <= j ? (i >= home && i < j) : (i >= home || i < j);
+		if (move)
 		{
 			db->ht[i] = db->ht[j];
 			db->ht[j] = HT_EMPTY;
@@ -806,503 +707,627 @@ static void ht_remove(CandleDB* db, uint32_t page_id)
 	}
 }
 
-/* Find a victim slot for eviction. Clock-style sweep. */
-static uint32_t cache_evict(CandleDB* db)
+/* A slot to reuse, by a clock sweep: first a clean unpinned one, needing no I/O; then a dirty one beyond the committed
+   watermark, written out early. Spilling is safe only for those: a page that existed before the transaction is
+   modified in place, and writing its mid-transaction bytes would destroy the copy that a rollback, or a reader on the
+   older meta, still needs. Spilled pages remain unreachable until commit starts writing pre-existing pages.
+   UINT32_MAX when every slot is pinned, unsafe to spill, or the spill failed. */
+static uint32_t cache_evict(cdb_db* db)
 {
-	/* Two passes around the clock:
-	 *   Pass 1: prefer a clean unpinned victim (no I/O).
-	 *   Pass 2: if none, spill a dirty unpinned victim to disk and reuse it.
-	 *
-	 * Dirty spill is safe because every dirty page during a transaction is
-	 * a freshly-allocated page id that is not yet reachable from any
-	 * committed meta page. Writing it to disk early does not publish it;
-	 * publication only happens at the meta flip in txn_commit. On crash,
-	 * the previous meta is still active and the spilled bytes are
-	 * unreachable garbage (reclaimed via freelist on the next clean
-	 * commit's allocation, or simply leaked beyond the bump pointer). */
-	for (uint32_t pass = 0; pass < 2; pass++)
+	uint32_t pass;
+	for (pass = 0; pass < 2; ++pass)
 	{
-		for (uint32_t scan = 0; scan < db->cache_capacity; scan++)
+		uint32_t scan;
+		for (scan = 0; scan < db->cache_capacity; ++scan)
 		{
 			uint32_t i = db->clock_hand;
+			cache_slot* slot = &db->slots[i];
 			db->clock_hand = (db->clock_hand + 1) % db->cache_capacity;
-			CacheSlot* s = &db->slots[i];
-			if (!s->valid) return i;
-			if (s->pin_count > 0) continue;
-			if (s->dirty)
+			if (!slot->valid)
 			{
-				if (pass == 0) continue; /* try clean first */
-				/* Spill is only safe for pages allocated by the current
-				 * transaction. Pre-existing pages are modified in place;
-				 * writing their mid-txn bytes to disk would corrupt the
-				 * pre-txn copy that rollback / a concurrent reader's old
-				 * meta still needs. */
-				if (!s->fresh) continue;
-				if (page_write_checked(db, s->page_id, s->bytes) != CANDLEDB_OK) continue; /* I/O error: try next */
-				s->dirty = false;
-				db->cache_spills++;
+				return i;
 			}
-			ht_remove(db, s->page_id);
-			s->valid = false;
-			s->fresh = false;
-			s->page_id = CANDLEDB_INVALID_PAGE;
+			if (slot->pin_count > 0)
+			{
+				continue;
+			}
+			if (slot->dirty)
+			{
+				if (pass == 0 || !slot->fresh)
+				{
+					continue;
+				}
+				if (page_write_checked(db, slot->page_id, slot->bytes) != DD_OK)
+				{
+					return UINT32_MAX;
+				}
+				slot->dirty = false;
+				db->cache_spills += 1;
+			}
+			ht_remove(db, slot->page_id);
+			slot->valid = false;
+			slot->fresh = false;
+			slot->page_id = CDB_INVALID_PAGE;
 			return i;
 		}
 	}
 	return UINT32_MAX;
 }
 
-/* Pin a page into cache, returning a pointer to its bytes. */
-static uint8_t* page_pin(CandleDB* db, uint32_t page_id)
+static uint32_t cache_claim(cdb_db* db)
 {
-	if (page_id == CANDLEDB_INVALID_PAGE) return NULL;
-	uint32_t i = ht_probe(db, page_id);
-	if (db->ht[i] != HT_EMPTY)
-	{
-		uint32_t s = db->ht[i];
-		db->slots[s].pin_count++;
-		db->slots[s].last_used = ++db->clock;
-		db->cache_hits++;
-		return db->slots[s].bytes;
-	}
-	db->cache_misses++;
+	uint64_t gen = db->err_gen;
 	uint32_t s = cache_evict(db);
-	if (s == UINT32_MAX)
+	if (s == UINT32_MAX && gen == db->err_gen)
 	{
-		db->cache_oom = true;
+		(void)note(db, DD_LIMIT, CDB_INVALID_PAGE, 0, "every cache page is pinned or unsafe to spill");
+	}
+	return s;
+}
+
+static bool page_is_fresh(const cdb_db* db, uint32_t page_id)
+{
+	return db->in_txn && page_id >= db->meta_read[db->active_meta].total_pages;
+}
+
+/* A page pinned in the cache, read and checked when it is not there; null, with the cause recorded, when it cannot
+   be had. The bytes stay valid only while it is pinned: any other pin may reuse an unpinned slot. */
+static uint8_t* page_pin_cached(cdb_db* db, uint32_t page_id)
+{
+	uint32_t i;
+	uint32_t s;
+	cache_slot* slot;
+	if (page_id >= db->meta[db->active_meta].total_pages)
+	{
+		(void)note(db, DD_MALFORMED, page_id, 0, "a page link is outside the current extent");
 		return NULL;
 	}
-	CacheSlot* slot = &db->slots[s];
-	if (page_read_checked(db, page_id, slot->bytes) != CANDLEDB_OK) return NULL;
+	i = ht_probe(db, page_id);
+	if (db->ht[i] != HT_EMPTY)
+	{
+		slot = &db->slots[db->ht[i]];
+		slot->pin_count += 1;
+		db->cache_hits += 1;
+		return slot->bytes;
+	}
+	db->cache_misses += 1;
+	s = cache_claim(db);
+	if (s == UINT32_MAX)
+	{
+		return NULL;
+	}
+	slot = &db->slots[s];
+	if (page_read_checked(db, page_id, slot->bytes) != DD_OK)
+	{
+		return NULL;
+	}
 	slot->page_id = page_id;
 	slot->pin_count = 1;
 	slot->dirty = false;
 	slot->valid = true;
-	slot->fresh = false;
-	slot->last_used = ++db->clock;
+	slot->fresh = page_is_fresh(db, page_id);
 	ht_insert(db, page_id, s);
 	return slot->bytes;
 }
 
-/* Pin a page WITHOUT reading from disk (for freshly-allocated pages).
- * Caller is expected to overwrite the buffer entirely. */
-static uint8_t* page_pin_zero(CandleDB* db, uint32_t page_id)
+static uint8_t* page_pin(cdb_db* db, uint32_t page_id)
 {
-	if (page_id == CANDLEDB_INVALID_PAGE) return NULL;
-	uint32_t i = ht_probe(db, page_id);
-	if (db->ht[i] != HT_EMPTY)
+	if (page_id < CDB_RESERVED_PAGES)
 	{
-		uint32_t s = db->ht[i];
-		db->slots[s].pin_count++;
-		db->slots[s].last_used = ++db->clock;
-		memset(db->slots[s].bytes, 0, CANDLEDB_PAGE_SIZE);
-		db->slots[s].dirty = true;
-		db->slots[s].fresh = db->in_txn;
-		return db->slots[s].bytes;
-	}
-	uint32_t s = cache_evict(db);
-	if (s == UINT32_MAX)
-	{
-		db->cache_oom = true;
+		(void)note(db, DD_MALFORMED, page_id, 0, "a data page link points to a reserved page");
 		return NULL;
 	}
-	CacheSlot* slot = &db->slots[s];
-	memset(slot->bytes, 0, CANDLEDB_PAGE_SIZE);
+	return page_pin_cached(db, page_id);
+}
+
+static uint8_t* symdir_pin(cdb_db* db, uint32_t page_id)
+{
+	CDB_CHECK(page_id >= CDB_SYMDIR_START && page_id < CDB_RESERVED_PAGES);
+	return page_pin_cached(db, page_id);
+}
+
+/* A page pinned without reading it, zeroed and dirty: for a page just allocated, which the caller fills. */
+static uint8_t* page_pin_zero(cdb_db* db, uint32_t page_id)
+{
+	uint32_t i;
+	uint32_t s;
+	cache_slot* slot;
+	CDB_CHECK(page_id != CDB_INVALID_PAGE);
+	i = ht_probe(db, page_id);
+	if (db->ht[i] != HT_EMPTY)
+	{
+		slot = &db->slots[db->ht[i]];
+		slot->pin_count += 1;
+		memset(slot->bytes, 0, CDB_PAGE_SIZE);
+		slot->dirty = true;
+		slot->fresh = page_is_fresh(db, page_id);
+		return slot->bytes;
+	}
+	s = cache_claim(db);
+	if (s == UINT32_MAX)
+	{
+		return NULL;
+	}
+	slot = &db->slots[s];
+	memset(slot->bytes, 0, CDB_PAGE_SIZE);
 	slot->page_id = page_id;
 	slot->pin_count = 1;
 	slot->dirty = true;
 	slot->valid = true;
-	slot->fresh = db->in_txn;
-	slot->last_used = ++db->clock;
+	slot->fresh = page_is_fresh(db, page_id);
 	ht_insert(db, page_id, s);
 	return slot->bytes;
 }
 
-static void page_unpin(CandleDB* db, uint32_t page_id)
+static void page_unpin(cdb_db* db, uint32_t page_id)
 {
 	uint32_t i = ht_probe(db, page_id);
-	if (db->ht[i] == HT_EMPTY) return;
-	CacheSlot* s = &db->slots[db->ht[i]];
-	if (s->pin_count > 0) s->pin_count--;
+	cache_slot* slot;
+	if (db->ht[i] == HT_EMPTY)
+	{
+		return;
+	}
+	slot = &db->slots[db->ht[i]];
+	if (slot->pin_count > 0)
+	{
+		slot->pin_count -= 1;
+	}
 }
 
-static void page_dirty(CandleDB* db, uint32_t page_id)
+static void page_dirty(cdb_db* db, uint32_t page_id)
 {
 	uint32_t i = ht_probe(db, page_id);
-	if (db->ht[i] == HT_EMPTY) return;
+	if (db->ht[i] == HT_EMPTY)
+	{
+		return;
+	}
 	db->slots[db->ht[i]].dirty = true;
 }
 
-/* Flush all dirty pages, sorted by page id so the kernel/storage sees
- * sequential writes and can coalesce them. With a typical 32-128 dirty
- * pages per batch, this is a meaningful win over an iteration-order
- * flush. */
-static CandleDB_Status cache_flush_all(CandleDB* db)
+/* Writes every dirty page, in page order so the storage sees sequential writes it can coalesce. */
+static dd_status cache_flush_all(cdb_db* db)
 {
-	/* Encode (page_id<<32)|slot_idx so a single u64 sort produces both
-	 * a page-ordered traversal and the slot index to look up bytes. */
-	uint64_t small[256];
-	uint64_t* keys = small;
 	uint32_t count = 0;
-	uint32_t cap = (uint32_t)(sizeof(small) / sizeof(small[0]));
-	bool keys_heap = false;
-	for (uint32_t i = 0; i < db->cache_capacity; i++)
+	uint32_t i;
+	dd_status s = DD_OK;
+	for (i = 0; i < db->cache_capacity; ++i)
 	{
-		CacheSlot* s = &db->slots[i];
-		if (!s->valid || !s->dirty) continue;
-		if (count == cap)
+		const cache_slot* slot = &db->slots[i];
+		if (slot->valid && slot->dirty)
 		{
-			uint32_t newcap = cap * 2;
-			uint64_t* nu;
-			if (keys_heap) nu = (uint64_t*)realloc(keys, newcap * sizeof(uint64_t));
-			else
-			{
-				nu = (uint64_t*)malloc(newcap * sizeof(uint64_t));
-				if (nu) memcpy(nu, keys, count * sizeof(uint64_t));
-			}
-			if (!nu)
-			{
-				if (keys_heap) free(keys);
-				return CANDLEDB_ERROR;
-			}
-			keys = nu;
-			cap = newcap;
-			keys_heap = true;
+			db->flush_keys[count] = ((uint64_t)slot->page_id << 32) | (uint64_t)i;
+			count += 1;
 		}
-		keys[count++] = ((uint64_t)s->page_id << 32) | (uint64_t)i;
 	}
-	if (count == 0) return CANDLEDB_OK;
-
-	/* Insertion sort for small N is faster than qsort overhead. */
-	for (uint32_t i = 1; i < count; i++)
+	for (i = 1; i < count; ++i)
 	{
-		uint64_t k = keys[i];
+		uint64_t key = db->flush_keys[i];
 		uint32_t j = i;
-		while (j > 0 && keys[j - 1] > k)
+		while (j > 0 && db->flush_keys[j - 1] > key)
 		{
-			keys[j] = keys[j - 1];
-			j--;
+			db->flush_keys[j] = db->flush_keys[j - 1];
+			j -= 1;
 		}
-		keys[j] = k;
+		db->flush_keys[j] = key;
 	}
-
-	CandleDB_Status rv = CANDLEDB_OK;
-	for (uint32_t i = 0; i < count; i++)
+	for (i = 0; i < count; ++i)
 	{
-		uint32_t s = (uint32_t)(keys[i] & 0xFFFFFFFFu);
-		CacheSlot* slot = &db->slots[s];
-		if (page_write_checked(db, slot->page_id, slot->bytes) != CANDLEDB_OK)
+		cache_slot* slot = &db->slots[(uint32_t)(db->flush_keys[i] & UINT64_C(0xFFFFFFFF))];
+		s = page_write_checked(db, slot->page_id, slot->bytes);
+		if (s != DD_OK)
 		{
-			rv = CANDLEDB_ERROR;
-			break;
+			return s;
 		}
 		slot->dirty = false;
-		slot->fresh = false; /* committed: page is permanent now */
+		slot->fresh = false; /* committed: the page is permanent now */
 	}
-	/* Also clear fresh on any slots that were spilled earlier in this
-	 * txn (already clean, didn't appear in the dirty list above). */
-	if (rv == CANDLEDB_OK)
+	/* Spilled pages are clean already, and permanent now too. */
+	for (i = 0; i < db->cache_capacity; ++i)
 	{
-		for (uint32_t i = 0; i < db->cache_capacity; i++) db->slots[i].fresh = false;
+		db->slots[i].fresh = false;
 	}
-	if (keys_heap) free(keys);
-	return rv;
+	return s;
 }
 
-/* Discard all dirty pages (rollback). Also invalidate any clean-but-fresh
- * slots: those are pages that were spilled mid-txn so their in-cache bytes
- * reflect aborted mid-txn state, and their page ids are about to be
- * returned to the freelist by the rollback. */
-static void cache_discard_dirty(CandleDB* db)
+/* Discard speculative pages, or drop the whole cache after an incomplete commit that may have changed the file. */
+static void cache_discard(cdb_db* db, bool all)
 {
-	for (uint32_t i = 0; i < db->cache_capacity; i++)
+	uint32_t i;
+	for (i = 0; i < db->cache_capacity; ++i)
 	{
-		CacheSlot* s = &db->slots[i];
-		if (!s->valid) continue;
-		if (s->pin_count != 0)
+		cache_slot* slot = &db->slots[i];
+		if (!slot->valid)
 		{
-			s->fresh = false;
 			continue;
 		}
-		if (!s->dirty && !s->fresh) continue;
-		ht_remove(db, s->page_id);
-		s->valid = false;
-		s->dirty = false;
-		s->fresh = false;
-		s->page_id = CANDLEDB_INVALID_PAGE;
+		if (slot->pin_count != 0)
+		{
+			slot->fresh = false;
+			continue;
+		}
+		if (!all && !slot->dirty && !slot->fresh)
+		{
+			continue;
+		}
+		ht_remove(db, slot->page_id);
+		slot->valid = false;
+		slot->dirty = false;
+		slot->fresh = false;
+		slot->page_id = CDB_INVALID_PAGE;
 	}
 }
 
-/*============================================================================
- * Page allocator (freelist + bump)
- *
- * Allocations during a transaction are tracked in db->txn_allocated so
- * rollback can return them to the freelist. The freelist itself is a
- * linked list of pages, each holding up to FREELIST_CAPACITY page IDs.
- *============================================================================*/
+/* ---- The page allocator: the free list, then the bump watermark --------------------------------------------- */
 
-static CandleDB_Status txn_track_alloc(CandleDB* db, uint32_t page_id)
+/* Whether page_id names a data page: past the reserved pages and inside the extent. The free list holds only these. */
+static bool page_is_data(cdb_db* db, uint32_t page_id)
 {
-	if (db->txn_allocated_count == db->txn_allocated_cap)
-	{
-		uint32_t newcap = db->txn_allocated_cap ? db->txn_allocated_cap * 2 : 64;
-		uint32_t* nu = (uint32_t*)realloc(db->txn_allocated, newcap * sizeof(uint32_t));
-		if (!nu) return CANDLEDB_ERROR;
-		db->txn_allocated = nu;
-		db->txn_allocated_cap = newcap;
-	}
-	db->txn_allocated[db->txn_allocated_count++] = page_id;
-	return CANDLEDB_OK;
+	return page_id >= (uint32_t)CDB_RESERVED_PAGES && page_id < meta_active(db)->total_pages;
 }
 
-static CandleDB_Status page_alloc(CandleDB* db, uint32_t* out_page_id)
+static dd_status page_alloc(cdb_db* db, uint32_t* out)
 {
-	MetaPage* m = &db->meta_buf[db->active_meta];
-	uint32_t pid = CANDLEDB_INVALID_PAGE;
-
-	if (m->freelist_head != CANDLEDB_INVALID_PAGE)
+	meta_page* m = meta_active(db);
+	uint32_t pid = CDB_INVALID_PAGE;
+	if (m->freelist_head != CDB_INVALID_PAGE)
 	{
 		uint32_t fl = m->freelist_head;
-		uint8_t* fp_bytes = page_pin(db, fl);
-		if (!fp_bytes) return CANDLEDB_ERROR;
-		FreelistPage* fp = (FreelistPage*)fp_bytes;
-		uint32_t* ids = (uint32_t*)(fp_bytes + sizeof(FreelistPage));
+		uint8_t* bytes;
+		freelist_header* fp;
+		if (!page_is_data(db, fl))
+		{
+			return note(db, DD_MALFORMED, fl, 0, "the free list starts outside the file's data pages");
+		}
+		bytes = page_pin(db, fl);
+		if (bytes == NULL)
+		{
+			return pin_failure(db);
+		}
+		fp = (freelist_header*)bytes;
+		if (fp->count > FREELIST_CAPACITY)
+		{
+			page_unpin(db, fl);
+			return note(db, DD_MALFORMED, fl, 0, "free-list page holds more than it can");
+		}
 		if (fp->count > 0)
 		{
-			fp->count--;
-			pid = ids[fp->count];
+			pid = get_u32(bytes + sizeof(freelist_header) + (size_t)4 * (fp->count - 1));
+			if (!page_is_data(db, pid))
+			{
+				page_unpin(db, fl);
+				return note(db, DD_MALFORMED, fl, 0, "a free-list entry lies outside the file's data pages");
+			}
+			fp->count -= 1;
 			page_dirty(db, fl);
 			page_unpin(db, fl);
 		}
 		else
 		{
-			/* Empty page; consume it as the allocation */
+			/* An empty list page is itself the allocation. */
 			m->freelist_head = fp->next_page;
 			page_unpin(db, fl);
 			pid = fl;
 		}
 	}
-
-	if (pid == CANDLEDB_INVALID_PAGE)
+	if (pid == CDB_INVALID_PAGE)
 	{
-		pid = (uint32_t)m->total_pages_allocated;
-		m->total_pages_allocated++;
+		if (m->total_pages >= (uint64_t)CDB_INVALID_PAGE)
+		{
+			return note(db, DD_LIMIT, CDB_INVALID_PAGE, 0, "the file has as many pages as a page id can name");
+		}
+		pid = (uint32_t)m->total_pages;
+		m->total_pages += 1;
 	}
-
-	if (txn_track_alloc(db, pid) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	*out_page_id = pid;
-	return CANDLEDB_OK;
+	*out = pid;
+	return DD_OK;
 }
 
-/* Return a page to the freelist. Used on rollback (allocated pages) and
- * on truncate (freed leaves). */
-static CandleDB_Status page_free(CandleDB* db, uint32_t page_id)
+/* Returns a page to the free list: on truncation and drops. */
+static dd_status page_free(cdb_db* db, uint32_t page_id)
 {
-	MetaPage* m = &db->meta_buf[db->active_meta];
-	uint32_t fl_head = m->freelist_head;
-
-	if (fl_head != CANDLEDB_INVALID_PAGE)
+	meta_page* m = meta_active(db);
+	uint32_t head = m->freelist_head;
+	uint8_t* nb;
+	freelist_header* nf;
+	if (!page_is_data(db, page_id))
 	{
-		uint8_t* fp_bytes = page_pin(db, fl_head);
-		if (!fp_bytes) return CANDLEDB_ERROR;
-		FreelistPage* fp = (FreelistPage*)fp_bytes;
-		uint32_t* ids = (uint32_t*)(fp_bytes + sizeof(FreelistPage));
+		return note(db, DD_MALFORMED, page_id, 0, "a freed page lies outside the file's data pages");
+	}
+	if (head != CDB_INVALID_PAGE)
+	{
+		uint8_t* bytes;
+		freelist_header* fp;
+		if (!page_is_data(db, head))
+		{
+			return note(db, DD_MALFORMED, head, 0, "the free list starts outside the file's data pages");
+		}
+		bytes = page_pin(db, head);
+		if (bytes == NULL)
+		{
+			return pin_failure(db);
+		}
+		fp = (freelist_header*)bytes;
 		if (fp->count < FREELIST_CAPACITY)
 		{
-			ids[fp->count++] = page_id;
-			page_dirty(db, fl_head);
-			page_unpin(db, fl_head);
-			return CANDLEDB_OK;
+			put_u32(bytes + sizeof(freelist_header) + (size_t)4 * fp->count, page_id);
+			fp->count += 1;
+			page_dirty(db, head);
+			page_unpin(db, head);
+			return DD_OK;
 		}
-		page_unpin(db, fl_head);
+		page_unpin(db, head);
 	}
-
-	/* Need a new freelist head. Use page_id itself to avoid recursion. */
-	uint8_t* nb = page_pin_zero(db, page_id);
-	if (!nb) return CANDLEDB_ERROR;
-	FreelistPage* nf = (FreelistPage*)nb;
-	nf->next_page = fl_head;
+	/* A new list head: the freed page itself, which needs no allocation. */
+	nb = page_pin_zero(db, page_id);
+	if (nb == NULL)
+	{
+		return pin_failure(db);
+	}
+	nf = (freelist_header*)nb;
+	nf->next_page = head;
 	nf->count = 0;
 	page_unpin(db, page_id);
 	m->freelist_head = page_id;
-	return CANDLEDB_OK;
+	return DD_OK;
 }
 
-/*============================================================================
- * Transaction begin / commit / rollback
- *============================================================================*/
+/* ---- Transactions ------------------------------------------------------------------------------------------- */
 
-static CandleDB_Status txn_begin(CandleDB* db)
+static dd_status txn_begin(cdb_db* db)
 {
-	if (db->in_txn) return CANDLEDB_ERROR;
-	if (db->readonly) return CANDLEDB_ERROR;
-	db->in_txn = true;
-	db->txn_allocated_count = 0;
-	db->cache_oom = false;
-	/* Stage future writes against the *inactive* meta page so the active
-	 * one stays consistent until commit. We work directly on the active
-	 * meta and copy to inactive at commit. */
-	return CANDLEDB_OK;
-}
-
-static CandleDB_Status meta_write(CandleDB* db, int which)
-{
-	MetaPage* m = &db->meta_buf[which];
-	m->magic = CANDLEDB_MAGIC;
-	m->crc32 = crc32_compute(m, sizeof(MetaPage) - sizeof(uint32_t));
-	/* Write meta page directly to disk, bypassing cache (meta pages are
-	 * never cached as regular pages). */
-	return io_write(db, which == 0 ? CANDLEDB_META_A_PAGE : CANDLEDB_META_B_PAGE, m);
-}
-
-/* Abandon the in-flight transaction and re-synchronize the handle with what
- * is actually on disk.
- *
- * The writer mutates the *active* meta in place (bump pointer, freelist head,
- * symbol count), so dropping the dirty pages is not enough: those mutations
- * describe pages that were never published. Re-reading both meta pages puts
- * the handle back on whatever the file really says, which is also the right
- * answer when a commit failed *after* the new meta reached the disk. */
-static void txn_discard(CandleDB* db)
-{
-	cache_discard_dirty(db);
-
-	MetaPage a, b;
-	if (io_read(db, CANDLEDB_META_A_PAGE, &a) == CANDLEDB_OK && io_read(db, CANDLEDB_META_B_PAGE, &b) == CANDLEDB_OK)
+	if (db->in_txn)
 	{
-		bool va = meta_validate(&a) == CANDLEDB_OK;
-		bool vb = meta_validate(&b) == CANDLEDB_OK;
-		if (va || vb)
+		return note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0, "a transaction is already in flight");
+	}
+	db->in_txn = true;
+	return DD_OK;
+}
+
+static dd_status meta_write(cdb_db* db, uint32_t which)
+{
+	meta_page* m = &db->meta[which];
+	m->magic = CDB_MAGIC;
+	m->crc32 = page_crc(db, (const uint8_t*)m);
+	/* Straight to the file: meta pages are never cached as pages. */
+	return io_write(db, which == 0 ? (uint32_t)CDB_META_A_PAGE : (uint32_t)CDB_META_B_PAGE, (const uint8_t*)m);
+}
+
+/* The meta read under the exclusive lock is the rollback image. Once the commit started, reread the file, which
+   may now have a different valid meta, without replacing the original failure in the diagnostics. */
+static void txn_discard(cdb_db* db, bool commit_started)
+{
+	cache_discard(db, commit_started);
+	db->meta[db->active_meta] = db->meta_read[db->active_meta];
+	db->in_txn = false;
+	if (commit_started)
+	{
+		cdb_diagnostic failure = db->last;
+		uint64_t gen = db->err_gen;
+		(void)db_refresh_meta(db);
+		db->last = failure;
+		db->err_gen = gen;
+	}
+}
+
+/* Writes the dirty pages, then the inactive meta with the next transaction id, with optional barriers.
+   On failure the cache is discarded, but writes that reached the file are not undone. */
+static dd_status txn_commit(cdb_db* db, bool sync)
+{
+	uint32_t next = 1u - db->active_meta;
+	dd_status s;
+	CDB_CHECK(db->in_txn);
+	s = cache_flush_all(db);
+	if (s == DD_OK && sync)
+	{
+		s = io_fsync(db);
+	}
+	if (s == DD_OK)
+	{
+		db->meta[next] = db->meta[db->active_meta];
+		db->meta[next].txn_id += 1;
+		db->meta[next].reader_epoch += 1;
+		s = meta_write(db, next);
+	}
+	if (s == DD_OK && sync)
+	{
+		s = io_fsync(db);
+	}
+	if (s != DD_OK)
+	{
+		txn_discard(db, true);
+		return s;
+	}
+	db->active_meta = next;
+	db->in_txn = false;
+	return DD_OK;
+}
+
+static void txn_rollback(cdb_db* db)
+{
+	if (db->in_txn)
+	{
+		txn_discard(db, false);
+	}
+}
+
+/* Ends a write that did not reach commit. */
+static dd_status write_failed(cdb_db* db, dd_status status)
+{
+	txn_rollback(db);
+	file_unlock(db);
+	cdb_audit(db, "a failed write");
+	return status;
+}
+
+/* Ends a write: commits, unlocks. */
+static dd_status write_done(cdb_db* db, bool sync, const char* where)
+{
+	dd_status s = txn_commit(db, sync);
+	file_unlock(db);
+	cdb_audit(db, where);
+	return s;
+}
+
+/* Ends a write that found nothing to change: the transaction modified nothing, so it ends without a commit. */
+static dd_status write_nothing(cdb_db* db, dd_status status)
+{
+	db->in_txn = false;
+	file_unlock(db);
+	cdb_audit(db, "a write that changed nothing");
+	return status;
+}
+
+/* Begins a public call that writes: refuses a read-only handle, takes the exclusive lock, refreshes the meta and
+   begins a transaction; on failure nothing is held. */
+static dd_status write_begin(cdb_db* db)
+{
+	dd_status s;
+	if (db->readonly)
+	{
+		return note(db, DD_ACCESS_DENIED, CDB_INVALID_PAGE, 0, "the store is read-only");
+	}
+	s = file_lock(db, true);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = db_refresh_meta(db);
+	if (s == DD_OK)
+	{
+		s = txn_begin(db);
+	}
+	if (s != DD_OK)
+	{
+		file_unlock(db);
+	}
+	return s;
+}
+
+/* Begins a public call that reads: the shared lock and a refreshed meta; on failure nothing is held. */
+static dd_status read_begin(cdb_db* db)
+{
+	dd_status s = file_lock(db, false);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = db_refresh_meta(db);
+	if (s != DD_OK)
+	{
+		file_unlock(db);
+	}
+	return s;
+}
+
+/* ---- The symbol directory ----------------------------------------------------------------------------------- */
+
+static void symdir_locate(uint64_t symbol, uint32_t* page, uint32_t* slot)
+{
+	uint32_t global = (uint32_t)(mix64(symbol) % (uint64_t)SYMDIR_TOTAL_SLOTS);
+	*page = (uint32_t)CDB_SYMDIR_START + global / (uint32_t)SYMDIR_SLOTS_PER_PAGE;
+	*slot = global % (uint32_t)SYMDIR_SLOTS_PER_PAGE;
+}
+
+/* The next slot of a linear probe, wrapping from the last directory page to the first. */
+static void symdir_step(uint32_t* page, uint32_t* slot)
+{
+	*slot += 1;
+	if (*slot == (uint32_t)SYMDIR_SLOTS_PER_PAGE)
+	{
+		*slot = 0;
+		*page += 1;
+		if (*page >= (uint32_t)(CDB_SYMDIR_START + CDB_SYMDIR_PAGES))
 		{
-			db->meta_buf[0] = a;
-			db->meta_buf[1] = b;
-			db->active_meta = (va && vb) ? ((a.txn_id >= b.txn_id) ? 0 : 1) : (va ? 0 : 1);
+			*page = CDB_SYMDIR_START;
 		}
 	}
-
-	db->in_txn = false;
-	db->txn_allocated_count = 0;
 }
 
-static CandleDB_Status txn_commit_ex(CandleDB* db, bool sync)
-{
-	if (!db->in_txn) return CANDLEDB_ERROR;
-	/* 1. Flush all dirty data pages */
-	if (cache_flush_all(db) != CANDLEDB_OK) goto fail;
-	/* 2. fsync to make data durable */
-	if (sync && io_fsync(db) != CANDLEDB_OK) goto fail;
-	/* 3. Bump txn_id, copy active -> inactive, write inactive meta */
-	int new_active = 1 - db->active_meta;
-	db->meta_buf[new_active] = db->meta_buf[db->active_meta];
-	db->meta_buf[new_active].txn_id++;
-	db->meta_buf[new_active].reader_epoch++;
-	if (meta_write(db, new_active) != CANDLEDB_OK) goto fail;
-	/* 4. fsync meta */
-	if (sync && io_fsync(db) != CANDLEDB_OK) goto fail;
-	/* 5. Flip in-memory active marker */
-	db->active_meta = new_active;
-	db->in_txn = false;
-	db->txn_allocated_count = 0;
-	return CANDLEDB_OK;
-fail:
-	txn_discard(db);
-	return CANDLEDB_ERROR;
-}
-
-static CandleDB_Status txn_commit(CandleDB* db)
-{
-	return txn_commit_ex(db, true);
-}
-
-static void txn_rollback(CandleDB* db)
-{
-	if (!db->in_txn) return;
-	txn_discard(db);
-}
-
-/*============================================================================
- * Symbol directory (open-addressing hash, reserved pages)
- *============================================================================*/
-
-#define SYMDIR_SLOTS_PER_PAGE (CDB_PAGE_BODY / (uint32_t)sizeof(SymDirSlot))
-#define SYMDIR_TOTAL_SLOTS (CANDLEDB_SYMDIR_PAGES * SYMDIR_SLOTS_PER_PAGE)
-
-CDB_STATIC_ASSERT(SYMDIR_SLOTS_PER_PAGE * sizeof(SymDirSlot) <= CDB_PAGE_BODY, symdir_page_fits);
-
-static void symdir_locate(uint64_t symbol, uint32_t* out_page, uint32_t* out_slot)
-{
-	uint64_t h = mix64(symbol);
-	uint32_t global = (uint32_t)(h % SYMDIR_TOTAL_SLOTS);
-	uint32_t per_pg = SYMDIR_SLOTS_PER_PAGE;
-	*out_page = CANDLEDB_SYMDIR_START + (global / per_pg);
-	*out_slot = global % per_pg;
-}
-
-/* A dropped symbol leaves a tombstone: clearing the slot outright would
- * break the probe chain of any symbol that collided with it. */
-#define SYMDIR_TOMBSTONE CANDLEDB_INVALID_PAGE
-
-static bool symdir_slot_empty(const SymDirSlot* s)
+static bool symdir_slot_empty(const symdir_slot* s)
 {
 	return s->root_page == 0 && s->symbol == 0;
 }
-static bool symdir_slot_live(const SymDirSlot* s)
+
+static bool symdir_slot_live(const symdir_slot* s)
 {
 	return !symdir_slot_empty(s) && s->root_page != SYMDIR_TOMBSTONE;
 }
 
-static CandleDB_Status symdir_create(CandleDB* db, uint64_t symbol, uint32_t pg, uint32_t slot, uint32_t* out_root)
+static dd_status symdir_create(cdb_db* db, uint64_t symbol, uint32_t pg, uint32_t slot, uint32_t* out_root)
 {
-	uint32_t root_pg;
-	if (page_alloc(db, &root_pg) != CANDLEDB_OK) return CANDLEDB_ERROR;
-
-	uint8_t* rb = page_pin_zero(db, root_pg);
-	if (!rb) return CANDLEDB_ERROR;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
+	uint32_t root_pg = 0;
+	uint8_t* rb;
+	uint8_t* bytes;
+	root_page* root;
+	symdir_slot* s;
+	uint32_t i;
+	dd_status st = page_alloc(db, &root_pg);
+	if (st != DD_OK)
+	{
+		return st;
+	}
+	rb = page_pin_zero(db, root_pg);
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)rb;
 	root->symbol = symbol;
 	root->min_time = UINT64_MAX;
 	root->max_time = 0;
 	root->record_count = 0;
 	root->leaf_count = 0;
-	root->first_leaf = CANDLEDB_INVALID_PAGE;
-	root->last_leaf = CANDLEDB_INVALID_PAGE;
+	root->first_leaf = CDB_INVALID_PAGE;
+	root->last_leaf = CDB_INVALID_PAGE;
 	root->current_max_level = 1;
-	root->rng_state = (uint32_t)mix64(symbol ^ 0xC0FFEEULL);
-	root->current_node_page = CANDLEDB_INVALID_PAGE;
-	for (int i = 0; i < CANDLEDB_MAX_LEVEL; i++) root->head_forward[i] = NODE_REF_NIL;
+	root->rng_state = (uint32_t)mix64(symbol ^ UINT64_C(0xC0FFEE));
+	root->current_node_page = CDB_INVALID_PAGE;
+	root->record_size = 0;
+	for (i = 0; i < CDB_MAX_LEVEL; ++i)
+	{
+		root->head_forward[i] = NODE_REF_NIL;
+	}
 	page_unpin(db, root_pg);
 
-	uint8_t* bytes = page_pin(db, pg);
-	if (!bytes) return CANDLEDB_ERROR;
-	SymDirSlot* s = (SymDirSlot*)bytes + slot;
+	bytes = symdir_pin(db, pg);
+	if (bytes == NULL)
+	{
+		return pin_failure(db);
+	}
+	s = (symdir_slot*)bytes + slot;
 	s->symbol = symbol;
 	s->root_page = root_pg;
 	page_dirty(db, pg);
 	page_unpin(db, pg);
 
-	db->meta_buf[db->active_meta].symbol_count++;
+	meta_active(db)->symbol_count += 1;
 	*out_root = root_pg;
-	return CANDLEDB_OK;
+	return DD_OK;
 }
 
-/* Linear-probe to find slot. Returns root_page or INVALID. */
-static CandleDB_Status symdir_lookup(CandleDB* db, uint64_t symbol, uint32_t* out_root, bool create_ok)
+/* symbol's root page by linear probe: DD_NOT_FOUND when it has none and create_ok is false; else one is made, in the
+   earliest tombstone on the probe chain when there is one, so a dropped symbol's slot is used again and the table
+   does not fill up. DD_LIMIT only when every slot holds a live symbol. */
+static dd_status symdir_lookup(cdb_db* db, uint64_t symbol, uint32_t* out_root, bool create_ok)
 {
-	uint32_t pg, slot;
+	uint32_t pg = 0;
+	uint32_t slot = 0;
+	uint32_t reuse_pg = CDB_INVALID_PAGE;
+	uint32_t reuse_slot = 0;
+	uint32_t probes;
 	symdir_locate(symbol, &pg, &slot);
-	uint32_t per_pg = SYMDIR_SLOTS_PER_PAGE;
-	uint64_t probes = 0;
-	uint32_t reuse_pg = CANDLEDB_INVALID_PAGE, reuse_slot = 0;
-
-	while (probes < SYMDIR_TOTAL_SLOTS)
+	for (probes = 0; probes < (uint32_t)SYMDIR_TOTAL_SLOTS; ++probes)
 	{
-		uint8_t* bytes = page_pin(db, pg);
-		if (!bytes) return CANDLEDB_ERROR;
-		SymDirSlot* s = (SymDirSlot*)bytes + slot;
-
-		if (s->root_page == SYMDIR_TOMBSTONE && s->symbol != symbol)
+		uint8_t* bytes = symdir_pin(db, pg);
+		const symdir_slot* s;
+		if (bytes == NULL)
 		{
-			if (reuse_pg == CANDLEDB_INVALID_PAGE)
+			return pin_failure(db);
+		}
+		s = (const symdir_slot*)bytes + slot;
+		if (s->root_page == SYMDIR_TOMBSTONE)
+		{
+			if (reuse_pg == CDB_INVALID_PAGE)
 			{
 				reuse_pg = pg;
 				reuse_slot = slot;
@@ -1311,584 +1336,746 @@ static CandleDB_Status symdir_lookup(CandleDB* db, uint64_t symbol, uint32_t* ou
 		}
 		else if (symdir_slot_empty(s))
 		{
+			page_unpin(db, pg);
 			if (!create_ok)
 			{
-				page_unpin(db, pg);
-				return CANDLEDB_NOT_FOUND;
+				return DD_NOT_FOUND;
 			}
-			page_unpin(db, pg);
-			/* Prefer an earlier tombstone so the table does not fill up. */
-			if (reuse_pg != CANDLEDB_INVALID_PAGE)
+			if (reuse_pg != CDB_INVALID_PAGE)
 			{
 				pg = reuse_pg;
 				slot = reuse_slot;
 			}
 			return symdir_create(db, symbol, pg, slot, out_root);
 		}
-		else if (s->symbol == symbol && s->root_page != SYMDIR_TOMBSTONE)
+		else if (s->symbol == symbol)
 		{
 			uint32_t root = s->root_page;
 			page_unpin(db, pg);
 			*out_root = root;
-			return CANDLEDB_OK;
+			return DD_OK;
 		}
 		else
 		{
 			page_unpin(db, pg);
 		}
-
-		/* Linear probe to next slot */
-		slot++;
-		if (slot == per_pg)
-		{
-			slot = 0;
-			pg++;
-			if (pg >= CANDLEDB_SYMDIR_START + CANDLEDB_SYMDIR_PAGES) pg = CANDLEDB_SYMDIR_START;
-		}
-		probes++;
+		symdir_step(&pg, &slot);
 	}
-	return CANDLEDB_FULL;
+	/* Every slot was probed: the symbol is not there, and no empty slot ends its chain. */
+	if (!create_ok)
+	{
+		return DD_NOT_FOUND;
+	}
+	if (reuse_pg != CDB_INVALID_PAGE)
+	{
+		return symdir_create(db, symbol, reuse_pg, reuse_slot, out_root);
+	}
+	return note(db, DD_LIMIT, CDB_INVALID_PAGE, 0, "the symbol directory is full");
 }
 
-/*============================================================================
- * Skip-list node operations
- *============================================================================*/
+/* ---- Skip-list nodes ---------------------------------------------------------------------------------------- */
 
-static SkipNode* node_at(uint8_t* page_bytes, uint32_t slot)
+/* The node ref names, in its page, which stays pinned (*pinned) until the caller unpins it; null, with the cause
+   recorded, when the page cannot be had or the ref points outside it. */
+static uint8_t* node_load(cdb_db* db, uint64_t ref, uint32_t* pinned)
 {
-	/* slot is 1-based */
-	return (SkipNode*)(page_bytes + NODE_PAGE_HDR_SIZE) + (slot - 1);
+	uint32_t pg = node_ref_page(ref);
+	uint32_t slot = node_ref_slot(ref);
+	uint8_t* bytes;
+	const node_page_header* h;
+	if ((ref >> NODE_REF_SLOT_BITS) > UINT32_MAX)
+	{
+		(void)note(db, DD_MALFORMED, CDB_INVALID_PAGE, 0, "a skip-list link exceeds the page id width");
+		return NULL;
+	}
+	if (slot == 0 || slot > (uint32_t)NODE_PAGE_CAPACITY)
+	{
+		(void)note(db, DD_MALFORMED, pg, 0, "a skip-list link points outside its node page");
+		return NULL;
+	}
+	bytes = page_pin(db, pg);
+	if (bytes == NULL)
+	{
+		return NULL;
+	}
+	h = (const node_page_header*)bytes;
+	if (h->used_count > NODE_PAGE_CAPACITY || slot > h->used_count)
+	{
+		page_unpin(db, pg);
+		(void)note(db, DD_MALFORMED, pg, 0, "a skip-list link points outside the used node slots");
+		return NULL;
+	}
+	*pinned = pg;
+	return bytes + NODE_PAGE_HDR + (size_t)(slot - 1) * NODE_SIZE;
 }
 
-/* Allocate a skip-list node, packing into root->current_node_page when
- * possible; allocates a new node page when full. Returns its node_ref. */
-static CandleDB_Status node_alloc_in_root(CandleDB* db, uint32_t root_pg, uint64_t* out_ref)
+/* A new node for the symbol, packed into its current node page while that has room, else into a new one, which is
+   chained to the last so a drop can free them all. */
+static dd_status node_alloc_in_root(cdb_db* db, uint32_t root_pg, uint64_t* out_ref)
 {
 	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb) return CANDLEDB_ERROR;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
-	uint32_t cur = root->current_node_page;
-
-	/* Try to use the current node page if it has space. */
-	if (cur != CANDLEDB_INVALID_PAGE)
+	root_page* root;
+	uint32_t cur;
+	uint32_t pg = 0;
+	uint8_t* b;
+	node_page_header* h;
+	dd_status s;
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)rb;
+	cur = root->current_node_page;
+	if (cur != CDB_INVALID_PAGE)
 	{
 		uint8_t* nb = page_pin(db, cur);
-		if (!nb)
+		if (nb == NULL)
 		{
 			page_unpin(db, root_pg);
-			return CANDLEDB_ERROR;
+			return pin_failure(db);
 		}
-		NodePageHeader* h = (NodePageHeader*)nb;
-		if (h->used_count < NODE_PAGE_CAPACITY)
+		h = (node_page_header*)nb;
+		if (h->used_count > NODE_PAGE_CAPACITY)
 		{
-			h->used_count++;
-			uint32_t slot = h->used_count; /* 1-based */
+			page_unpin(db, cur);
+			page_unpin(db, root_pg);
+			return note(db, DD_MALFORMED, cur, 0, "node page holds more nodes than it can");
+		}
+		if (h->used_count < (uint32_t)NODE_PAGE_CAPACITY)
+		{
+			h->used_count += 1;
+			*out_ref = node_ref(cur, h->used_count);
 			page_dirty(db, cur);
 			page_unpin(db, cur);
 			page_unpin(db, root_pg);
-			*out_ref = NODE_REF(cur, slot);
-			return CANDLEDB_OK;
+			return DD_OK;
 		}
 		page_unpin(db, cur);
 	}
-
-	/* Allocate a fresh node page. */
-	uint32_t pg;
-	if (page_alloc(db, &pg) != CANDLEDB_OK)
+	s = page_alloc(db, &pg);
+	if (s != DD_OK)
 	{
 		page_unpin(db, root_pg);
-		return CANDLEDB_ERROR;
+		return s;
 	}
-	uint8_t* b = page_pin_zero(db, pg);
-	if (!b)
+	b = page_pin_zero(db, pg);
+	if (b == NULL)
 	{
 		page_unpin(db, root_pg);
-		return CANDLEDB_ERROR;
+		return pin_failure(db);
 	}
-	NodePageHeader* h = (NodePageHeader*)b;
+	h = (node_page_header*)b;
 	h->used_count = 1;
-	h->next_node_page = root->current_node_page; /* chain, so drop can free them */
+	h->next_node_page = root->current_node_page;
 	page_unpin(db, pg);
-
 	root->current_node_page = pg;
 	page_dirty(db, root_pg);
 	page_unpin(db, root_pg);
-
-	*out_ref = NODE_REF(pg, 1);
-	return CANDLEDB_OK;
+	*out_ref = node_ref(pg, 1);
+	return DD_OK;
 }
 
-/* Read a node (returns ref to caller-owned scratch); also pins page. */
-static SkipNode* node_load(CandleDB* db, uint64_t ref, uint32_t* out_pinned_page)
+/* A tower height for a new node, from the symbol's own generator: p = 1/2 a level. */
+static uint32_t random_level(root_page* root)
 {
-	uint32_t pg = NODE_REF_PAGE(ref);
-	uint32_t sl = NODE_REF_SLOT(ref);
-	uint8_t* b = page_pin(db, pg);
-	if (!b) return NULL;
-	*out_pinned_page = pg;
-	return node_at(b, sl);
-}
-
-/*============================================================================
- * Random level (per-symbol PRNG, p=0.5)
- *============================================================================*/
-
-static int random_level(SymbolRootPage* root)
-{
-	int level = 1;
-	while (level < CANDLEDB_MAX_LEVEL)
+	uint32_t level = 1;
+	while (level < CDB_MAX_LEVEL)
 	{
 		root->rng_state = root->rng_state * 1664525u + 1013904223u;
-		if ((root->rng_state >> 16) & 1u) level++;
-		else break;
+		if (((root->rng_state >> 16) & 1u) == 0)
+		{
+			break;
+		}
+		level += 1;
 	}
 	return level;
 }
 
-/*============================================================================
- * Skip-list descent helpers
- *
- * find_le_leaf: find the leaf that *should* contain `time` for this symbol —
- *   i.e. the leaf whose [min_time..max_time] interval covers `time`, OR the
- *   last leaf with first_time <= time.
- *
- * Returns leaf page id and the predecessor node_ref array (per level) for
- * splice operations.
- *============================================================================*/
+/* ---- Descent ------------------------------------------------------------------------------------------------ */
 
-typedef struct DescentResult
+/* Where a key falls in a symbol's skip list: the leaf that holds it, or would - the last whose first key is not above
+   it, or the first leaf when every one is above it - and each level's predecessor, for a splice. */
+typedef struct descent
 {
-	uint64_t pred_ref[CANDLEDB_MAX_LEVEL]; /* node_ref of predecessor at each level (NIL = head) */
-	uint32_t leaf_page;                    /* INVALID if no leaf <= time */
-} DescentResult;
+	uint64_t pred_ref[CDB_MAX_LEVEL]; /* NODE_REF_NIL: the head */
+	uint32_t leaf_page;               /* CDB_INVALID_PAGE: no leaf at or before the key */
+} descent;
 
-/* `strict` makes the walk stop at the first node whose key is >= the
- * target rather than > it, so pred_ref[] holds the predecessors of the
- * node with exactly that key — what skiplist_unlink needs. */
-static CandleDB_Status descend_ex(CandleDB* db, uint32_t root_pg, uint64_t time, uint32_t seq, bool strict,
-                                  DescentResult* out)
+/* strict stops each level at the first node whose key is not below the target, rather than above it, so pred_ref
+   holds the predecessors of the node with exactly that key: what skiplist_unlink needs. */
+static dd_status descend_ex(cdb_db* db, uint32_t root_pg, uint64_t time, uint32_t seq, bool strict, descent* out)
 {
 	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb) return CANDLEDB_ERROR;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
-
-	for (int i = 0; i < CANDLEDB_MAX_LEVEL; i++) out->pred_ref[i] = NODE_REF_NIL;
-	out->leaf_page = CANDLEDB_INVALID_PAGE;
-
-	uint64_t curr_ref = NODE_REF_NIL; /* "head" sentinel */
-	int level = root->current_max_level - 1;
-
-	/* Walk down from top level */
-	for (; level >= 0; level--)
+	const root_page* root;
+	uint64_t curr = NODE_REF_NIL;
+	uint64_t steps = 0; /* keys only rise along a descent, so it visits each node once */
+	int32_t level;
+	uint32_t i;
+	if (rb == NULL)
 	{
+		return pin_failure(db);
+	}
+	root = (const root_page*)rb;
+	for (i = 0; i < CDB_MAX_LEVEL; ++i)
+	{
+		out->pred_ref[i] = NODE_REF_NIL;
+	}
+	out->leaf_page = CDB_INVALID_PAGE;
+	for (level = (int32_t)root_levels(root) - 1; level >= 0; --level)
+	{
+		uint32_t lv = (uint32_t)level;
 		for (;;)
 		{
-			uint64_t next_ref = (curr_ref == NODE_REF_NIL) ? root->head_forward[level] : 0;
-			if (curr_ref != NODE_REF_NIL)
+			uint64_t next;
+			uint32_t np = 0;
+			const uint8_t* nn;
+			uint64_t ft;
+			uint32_t fs;
+			if (curr == NODE_REF_NIL)
 			{
-				/* Re-load curr to read its forward[] */
-				uint32_t cp;
-				SkipNode* cn = node_load(db, curr_ref, &cp);
-				if (!cn)
+				next = root->head_forward[lv];
+			}
+			else
+			{
+				uint32_t cp = 0;
+				const uint8_t* cn = node_load(db, curr, &cp);
+				if (cn == NULL)
 				{
 					page_unpin(db, root_pg);
-					return CANDLEDB_ERROR;
+					return pin_failure(db);
 				}
-				next_ref = cn->forward[level];
+				next = node_forward(cn, lv);
 				page_unpin(db, cp);
 			}
-			if (next_ref == NODE_REF_NIL) break;
-			uint32_t np;
-			SkipNode* nn = node_load(db, next_ref, &np);
-			if (!nn)
+			if (next == NODE_REF_NIL)
+			{
+				break;
+			}
+			nn = node_load(db, next, &np);
+			if (nn == NULL)
 			{
 				page_unpin(db, root_pg);
-				return CANDLEDB_ERROR;
+				return pin_failure(db);
 			}
-			uint64_t ft = nn->first_time;
-			uint32_t fs = nn->first_seq;
+			ft = node_first_time(nn);
+			fs = node_first_seq(nn);
 			page_unpin(db, np);
-			if (key_cmp(ft, fs, time, seq) > (strict ? -1 : 0)) break;
-			curr_ref = next_ref;
+			if (key_cmp(ft, fs, time, seq) > (strict ? -1 : 0))
+			{
+				break;
+			}
+			if (!chain_step(db, &steps, node_ref_page(next)))
+			{
+				page_unpin(db, root_pg);
+				return DD_MALFORMED;
+			}
+			curr = next;
 		}
-		out->pred_ref[level] = curr_ref;
+		out->pred_ref[lv] = curr;
 	}
-	/* curr_ref now holds the rightmost node with first_time <= time, or NIL */
-	if (curr_ref != NODE_REF_NIL)
+	if (curr != NODE_REF_NIL)
 	{
-		uint32_t cp;
-		SkipNode* cn = node_load(db, curr_ref, &cp);
-		if (!cn)
+		uint32_t cp = 0;
+		const uint8_t* cn = node_load(db, curr, &cp);
+		if (cn == NULL)
 		{
 			page_unpin(db, root_pg);
-			return CANDLEDB_ERROR;
+			return pin_failure(db);
 		}
-		out->leaf_page = cn->leaf_page;
+		out->leaf_page = node_leaf(cn);
 		page_unpin(db, cp);
 	}
 	else
 	{
-		/* No node ≤ time: use first_leaf if any (handles time < min_time) */
 		out->leaf_page = root->first_leaf;
 	}
 	page_unpin(db, root_pg);
-	return CANDLEDB_OK;
+	return DD_OK;
 }
 
-static CandleDB_Status descend(CandleDB* db, uint32_t root_pg, uint64_t time, uint32_t seq, DescentResult* out)
+static dd_status descend(cdb_db* db, uint32_t root_pg, uint64_t time, uint32_t seq, descent* out)
 {
 	return descend_ex(db, root_pg, time, seq, false, out);
 }
 
-/*============================================================================
- * Leaf operations
- *
- * Everything below works on either layout. Read paths go through
- * leaf_find / leaf_key_at / leaf_val_at so the rest of the engine does not
- * need to know which one a leaf uses.
- *============================================================================*/
+/* ---- Leaves ------------------------------------------------------------------------------------------------- */
 
-static LeafSlot* leaf_slots(uint8_t* page)
+static void copy_bytes(uint8_t* dst, dd_view_u8 src)
 {
-	return (LeafSlot*)(page + LEAF_HDR_SIZE);
-}
-
-static uint64_t* leaf_ftimes(uint8_t* page)
-{
-	return (uint64_t*)(page + LEAF_HDR_SIZE);
-}
-static uint32_t* leaf_fseqs(uint8_t* page)
-{
-	uint32_t cap = LEAF_FIXED_CAP(((LeafHeader*)page)->record_size);
-	return (uint32_t*)(page + LEAF_HDR_SIZE + (size_t)8u * cap);
-}
-static uint8_t* leaf_fvals(uint8_t* page)
-{
-	uint32_t cap = LEAF_FIXED_CAP(((LeafHeader*)page)->record_size);
-	return page + LEAF_HDR_SIZE + (size_t)12u * cap;
-}
-
-static uint32_t leaf_free_space(const LeafHeader* h)
-{
-	uint32_t slots_end = LEAF_HDR_SIZE + h->record_count * (uint32_t)LEAF_SLOT_SIZE;
-	if (slots_end > h->value_heap_bottom) return 0;
-	return h->value_heap_bottom - slots_end;
-}
-
-/* Index of the first record whose key >= (time, seq), or record_count. */
-static uint32_t leaf_find(const uint8_t* page, uint64_t time, uint32_t seq, bool* exact)
-{
-	const LeafHeader* h = (const LeafHeader*)page;
-	uint32_t lo = 0, hi = h->record_count;
-	*exact = false;
-
-	if (h->record_size)
+	if (src.len != 0)
 	{
-		const uint64_t* ts = (const uint64_t*)(page + LEAF_HDR_SIZE);
-		uint32_t cap = LEAF_FIXED_CAP(h->record_size);
-		const uint32_t* sq = (const uint32_t*)(page + LEAF_HDR_SIZE + (size_t)8u * cap);
-		while (lo < hi)
-		{
-			uint32_t mid = (lo + hi) >> 1;
-			if (key_cmp(ts[mid], sq[mid], time, seq) < 0) lo = mid + 1;
-			else hi = mid;
-		}
-		if (lo < h->record_count && ts[lo] == time && sq[lo] == seq) *exact = true;
-		return lo;
+		memcpy(dst, src.p, src.len);
 	}
-
-	const LeafSlot* slots = (const LeafSlot*)(page + LEAF_HDR_SIZE);
-	while (lo < hi)
-	{
-		uint32_t mid = (lo + hi) >> 1;
-		if (key_cmp(slots[mid].time, slots[mid].seq, time, seq) < 0) lo = mid + 1;
-		else hi = mid;
-	}
-	if (lo < h->record_count && slots[lo].time == time && slots[lo].seq == seq) *exact = true;
-	return lo;
 }
 
-static void leaf_key_at(const uint8_t* page, uint32_t i, uint64_t* time_out, uint32_t* seq_out)
+/* A fixed-width leaf's capacity; 0 for a record size no leaf has. */
+static uint32_t fixed_cap(uint32_t record_size)
 {
-	const LeafHeader* h = (const LeafHeader*)page;
-	if (h->record_size)
+	if (record_size == 0 || record_size > CDB_MAX_RECORD_SIZE)
 	{
-		uint32_t cap = LEAF_FIXED_CAP(h->record_size);
-		*time_out = ((const uint64_t*)(page + LEAF_HDR_SIZE))[i];
-		*seq_out = ((const uint32_t*)(page + LEAF_HDR_SIZE + (size_t)8u * cap))[i];
+		return 0;
+	}
+	return (uint32_t)(PAGE_BODY - LEAF_HDR) / (12u + record_size);
+}
+
+static size_t fixed_seqs_off(uint32_t cap)
+{
+	return (size_t)LEAF_HDR + (size_t)8 * cap;
+}
+
+static size_t fixed_vals_off(uint32_t cap)
+{
+	return (size_t)LEAF_HDR + (size_t)12 * cap;
+}
+
+static size_t slot_off(uint32_t i)
+{
+	return (size_t)LEAF_HDR + (size_t)i * SLOT_SIZE;
+}
+
+static uint32_t slot_value_offset(const uint8_t* page, uint32_t i)
+{
+	return get_u32(page + slot_off(i) + SLOT_OFFSET);
+}
+
+static uint32_t slot_value_len(const uint8_t* page, uint32_t i)
+{
+	return get_u16(page + slot_off(i) + SLOT_LEN);
+}
+
+static void slot_put(uint8_t* page, uint32_t i, uint64_t time, uint32_t seq, uint32_t offset, uint32_t len)
+{
+	uint8_t* s = page + slot_off(i);
+	put_u64(s + SLOT_TIME, time);
+	put_u32(s + SLOT_SEQ, seq);
+	put_u32(s + SLOT_OFFSET, offset);
+	put_u16(s + SLOT_LEN, (uint16_t)len);
+	put_u16(s + SLOT_LEN + 2, 0);
+}
+
+static void slot_set_value(uint8_t* page, uint32_t i, uint32_t offset, uint32_t len)
+{
+	uint8_t* s = page + slot_off(i);
+	put_u32(s + SLOT_OFFSET, offset);
+	put_u16(s + SLOT_LEN, (uint16_t)len);
+}
+
+/* The leaf's record count held to what its layout has room for, so a damaged header cannot send a read outside the
+   page. */
+static uint32_t leaf_count(const uint8_t* page)
+{
+	const leaf_header* h = (const leaf_header*)page;
+	uint32_t room = h->record_size != 0 ? fixed_cap(h->record_size) : (uint32_t)(PAGE_BODY - LEAF_HDR) / SLOT_SIZE;
+	return min_u32(h->record_count, room);
+}
+
+/* Whether the leaf's header contradicts its layout: what a writer refuses to build on. */
+static bool leaf_damaged(const uint8_t* page)
+{
+	const leaf_header* h = (const leaf_header*)page;
+	if (h->record_size != 0)
+	{
+		return fixed_cap(h->record_size) == 0 || h->record_count > fixed_cap(h->record_size);
+	}
+	return h->value_heap_bottom > PAGE_BODY ||
+	       (uint64_t)LEAF_HDR + (uint64_t)h->record_count * SLOT_SIZE > (uint64_t)h->value_heap_bottom;
+}
+
+static void leaf_key_at(const uint8_t* page, uint32_t i, uint64_t* time, uint32_t* seq)
+{
+	const leaf_header* h = (const leaf_header*)page;
+	if (h->record_size != 0)
+	{
+		uint32_t cap = fixed_cap(h->record_size);
+		*time = get_u64(page + LEAF_HDR + (size_t)8 * i);
+		*seq = get_u32(page + fixed_seqs_off(cap) + (size_t)4 * i);
 	}
 	else
 	{
-		const LeafSlot* s = &((const LeafSlot*)(page + LEAF_HDR_SIZE))[i];
-		*time_out = s->time;
-		*seq_out = s->seq;
+		*time = get_u64(page + slot_off(i) + SLOT_TIME);
+		*seq = get_u32(page + slot_off(i) + SLOT_SEQ);
 	}
 }
 
-static const uint8_t* leaf_val_at(const uint8_t* page, uint32_t i, uint32_t* len_out)
+/* Record i's value, in the page; false when i is not one of the leaf's records or a damaged slot points outside the
+   leaf's heap. */
+static bool leaf_value(const uint8_t* page, uint32_t i, dd_view_u8* out)
 {
-	const LeafHeader* h = (const LeafHeader*)page;
-	if (h->record_size)
+	const leaf_header* h = (const leaf_header*)page;
+	uint32_t count = leaf_count(page);
+	uint32_t offset;
+	uint32_t len;
+	if (i >= count)
 	{
-		uint32_t cap = LEAF_FIXED_CAP(h->record_size);
-		*len_out = h->record_size;
-		return page + LEAF_HDR_SIZE + (size_t)12u * cap + (size_t)i * h->record_size;
+		return false;
 	}
-	const LeafSlot* s = &((const LeafSlot*)(page + LEAF_HDR_SIZE))[i];
-	*len_out = s->value_len;
-	return page + s->value_offset;
+	if (h->record_size != 0)
+	{
+		uint32_t cap = fixed_cap(h->record_size);
+		*out = dd_view_u8_make(page + fixed_vals_off(cap) + (size_t)i * h->record_size, h->record_size);
+		return true;
+	}
+	offset = slot_value_offset(page, i);
+	len = slot_value_len(page, i);
+	if (offset < h->value_heap_bottom || offset < slot_off(count) || offset > PAGE_BODY || len > CDB_MAX_VALUE ||
+	    len > PAGE_BODY - offset)
+	{
+		return false;
+	}
+	*out = dd_view_u8_make(page + offset, len);
+	return true;
+}
+
+/* The index of the first record whose key is not below (time, seq), or the record count. */
+static uint32_t leaf_find(const uint8_t* page, uint64_t time, uint32_t seq, bool* exact)
+{
+	uint32_t count = leaf_count(page);
+	uint32_t lo = 0;
+	uint32_t hi = count;
+	*exact = false;
+	while (lo < hi)
+	{
+		uint32_t mid = lo + (hi - lo) / 2;
+		uint64_t t;
+		uint32_t s;
+		leaf_key_at(page, mid, &t, &s);
+		if (key_cmp(t, s, time, seq) < 0)
+		{
+			lo = mid + 1;
+		}
+		else
+		{
+			hi = mid;
+		}
+	}
+	if (lo < count)
+	{
+		uint64_t t;
+		uint32_t s;
+		leaf_key_at(page, lo, &t, &s);
+		*exact = t == time && s == seq;
+	}
+	return lo;
 }
 
 static void leaf_init(uint8_t* page, uint64_t symbol, uint32_t record_size)
 {
-	LeafHeader* h = (LeafHeader*)page;
-	memset(page, 0, CANDLEDB_PAGE_SIZE);
+	leaf_header* h = (leaf_header*)page;
+	memset(page, 0, CDB_PAGE_SIZE);
 	h->symbol = symbol;
 	h->min_time = UINT64_MAX;
 	h->max_time = 0;
 	h->record_count = 0;
 	h->record_size = record_size;
-	h->value_heap_bottom = CDB_PAGE_BODY;
-	h->prev_leaf = CANDLEDB_INVALID_PAGE;
-	h->next_leaf = CANDLEDB_INVALID_PAGE;
+	h->value_heap_bottom = PAGE_BODY;
+	h->prev_leaf = CDB_INVALID_PAGE;
+	h->next_leaf = CDB_INVALID_PAGE;
 	h->skiplist_node_ref = NODE_REF_NIL;
 }
 
-/* Try to insert (time, seq, value) into an existing leaf. With `overwrite`,
- * an existing key is replaced instead of rejected and *replaced is set.
- * Returns:
- *   CANDLEDB_OK   — inserted or replaced
- *   CANDLEDB_FULL — caller must split
- *   CANDLEDB_INVAL — duplicate and overwrite not requested, or a value whose
- *                   length does not match the symbol's declared record size
- */
-static CandleDB_Status leaf_upsert(uint8_t* page, uint64_t time, uint32_t seq, const void* value, size_t vlen,
-                                   bool overwrite, bool* replaced)
+static uint32_t leaf_free_space(const leaf_header* h)
 {
-	LeafHeader* h = (LeafHeader*)page;
-	*replaced = false;
-
-	bool exact;
-	uint32_t pos = leaf_find(page, time, seq, &exact);
-
-	if (h->record_size)
+	uint64_t slots_end = (uint64_t)LEAF_HDR + (uint64_t)h->record_count * SLOT_SIZE;
+	if (h->value_heap_bottom > PAGE_BODY || slots_end > (uint64_t)h->value_heap_bottom)
 	{
-		uint32_t R = h->record_size;
-		if (vlen != R) return CANDLEDB_INVAL;
-		uint64_t* ts = leaf_ftimes(page);
-		uint32_t* sq = leaf_fseqs(page);
-		uint8_t* vs = leaf_fvals(page);
+		return 0;
+	}
+	return h->value_heap_bottom - (uint32_t)slots_end;
+}
 
+/* Whether the leaf has room for one more record of vlen bytes. */
+static bool leaf_has_room(const leaf_header* h, size_t vlen)
+{
+	if (h->record_size != 0)
+	{
+		return h->record_count < fixed_cap(h->record_size);
+	}
+	return (size_t)leaf_free_space(h) >= SLOT_SIZE + vlen;
+}
+
+typedef enum upsert_result
+{
+	UPSERT_DONE,
+	UPSERT_FULL,       /* the caller splits */
+	UPSERT_EXISTS,     /* a duplicate, and no overwrite */
+	UPSERT_WRONG_SIZE, /* a value of another length than a fixed-width symbol's records */
+	UPSERT_DAMAGED     /* the leaf's layout is broken */
+} upsert_result;
+
+static dd_status upsert_failure(cdb_db* db, upsert_result r)
+{
+	switch (r)
+	{
+	case UPSERT_DONE: return DD_OK;
+	case UPSERT_FULL: return note(db, DD_LIMIT, CDB_INVALID_PAGE, 0, "a leaf has no room after a split");
+	case UPSERT_EXISTS: return note(db, DD_EXISTS, CDB_INVALID_PAGE, 0, "a record with that key exists");
+	case UPSERT_WRONG_SIZE:
+		return note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0, "a value's length is not the symbol's record size");
+	case UPSERT_DAMAGED: return note(db, DD_MALFORMED, CDB_INVALID_PAGE, 0, "a leaf's layout is damaged");
+	}
+	return DD_MALFORMED;
+}
+
+static void leaf_widen_bounds(leaf_header* h, uint64_t time)
+{
+	if (time < h->min_time)
+	{
+		h->min_time = time;
+	}
+	if (time > h->max_time)
+	{
+		h->max_time = time;
+	}
+}
+
+/* Puts (time, seq, value) into the leaf; with overwrite an existing key is replaced, and *replaced says so. */
+static upsert_result leaf_upsert(uint8_t* page, uint64_t time, uint32_t seq, dd_view_u8 value, bool overwrite,
+                                 bool* replaced)
+{
+	leaf_header* h = (leaf_header*)page;
+	bool exact = false;
+	uint32_t pos;
+	*replaced = false;
+	if (leaf_damaged(page))
+	{
+		return UPSERT_DAMAGED;
+	}
+	pos = leaf_find(page, time, seq, &exact);
+	if (h->record_size != 0)
+	{
+		uint32_t r = h->record_size;
+		uint32_t cap = fixed_cap(r);
+		uint8_t* seqs = page + fixed_seqs_off(cap);
+		uint8_t* vals = page + fixed_vals_off(cap);
+		uint32_t tail;
+		if (value.len != r)
+		{
+			return UPSERT_WRONG_SIZE;
+		}
 		if (exact)
 		{
-			if (!overwrite) return CANDLEDB_INVAL;
-			memcpy(vs + (size_t)pos * R, value, R);
+			if (!overwrite)
+			{
+				return UPSERT_EXISTS;
+			}
+			copy_bytes(vals + (size_t)pos * r, value);
 			*replaced = true;
-			return CANDLEDB_OK;
+			return UPSERT_DONE;
 		}
-		if (h->record_count >= LEAF_FIXED_CAP(R)) return CANDLEDB_FULL;
-
-		uint32_t tail = h->record_count - pos;
-		if (tail)
+		if (h->record_count >= cap)
 		{
-			memmove(&ts[pos + 1], &ts[pos], (size_t)tail * 8);
-			memmove(&sq[pos + 1], &sq[pos], (size_t)tail * 4);
-			memmove(vs + (size_t)(pos + 1) * R, vs + (size_t)pos * R, (size_t)tail * R);
+			return UPSERT_FULL;
 		}
-		ts[pos] = time;
-		sq[pos] = seq;
-		memcpy(vs + (size_t)pos * R, value, R);
-		h->record_count++;
-		if (time < h->min_time) h->min_time = time;
-		if (time > h->max_time) h->max_time = time;
-		return CANDLEDB_OK;
+		tail = h->record_count - pos;
+		if (tail != 0)
+		{
+			memmove(page + LEAF_HDR + (size_t)8 * (pos + 1), page + LEAF_HDR + (size_t)8 * pos, (size_t)tail * 8);
+			memmove(seqs + (size_t)4 * (pos + 1), seqs + (size_t)4 * pos, (size_t)tail * 4);
+			memmove(vals + (size_t)(pos + 1) * r, vals + (size_t)pos * r, (size_t)tail * r);
+		}
+		put_u64(page + LEAF_HDR + (size_t)8 * pos, time);
+		put_u32(seqs + (size_t)4 * pos, seq);
+		copy_bytes(vals + (size_t)pos * r, value);
+		h->record_count += 1;
+		leaf_widen_bounds(h, time);
+		return UPSERT_DONE;
 	}
-
-	LeafSlot* slots = leaf_slots(page);
-
 	if (exact)
 	{
-		if (!overwrite) return CANDLEDB_INVAL;
-		LeafSlot* s = &slots[pos];
-		if (vlen <= s->value_len)
+		uint32_t old_offset = slot_value_offset(page, pos);
+		uint32_t old_len = slot_value_len(page, pos);
+		if (!overwrite)
 		{
-			/* Shrinking leaves a hole; the next leaf_compact reclaims it. */
-			memcpy(page + s->value_offset, value, vlen);
+			return UPSERT_EXISTS;
+		}
+		if (old_offset < h->value_heap_bottom || old_offset > PAGE_BODY || old_len > PAGE_BODY - old_offset)
+		{
+			return UPSERT_DAMAGED;
+		}
+		if (value.len <= old_len)
+		{
+			/* Shrinking leaves a hole that the next compaction reclaims. */
+			copy_bytes(page + old_offset, value);
+			slot_set_value(page, pos, old_offset, (uint32_t)value.len);
 		}
 		else
 		{
-			if (leaf_free_space(h) < vlen) return CANDLEDB_FULL;
-			h->value_heap_bottom -= (uint32_t)vlen;
-			memcpy(page + h->value_heap_bottom, value, vlen);
-			s->value_offset = h->value_heap_bottom;
+			if ((size_t)leaf_free_space(h) < value.len)
+			{
+				return UPSERT_FULL;
+			}
+			h->value_heap_bottom -= (uint32_t)value.len;
+			copy_bytes(page + h->value_heap_bottom, value);
+			slot_set_value(page, pos, h->value_heap_bottom, (uint32_t)value.len);
 		}
-		s->value_len = (uint16_t)vlen;
 		*replaced = true;
-		return CANDLEDB_OK;
+		return UPSERT_DONE;
 	}
-
-	/* Need room for one slot + vlen bytes */
-	uint32_t needed = (uint32_t)(LEAF_SLOT_SIZE + vlen);
-	if (leaf_free_space(h) < needed) return CANDLEDB_FULL;
-
-	/* Place value */
-	h->value_heap_bottom -= (uint32_t)vlen;
-	memcpy(page + h->value_heap_bottom, value, vlen);
-
-	/* Shift slots[pos..count-1] to [pos+1..count] */
+	if ((size_t)leaf_free_space(h) < SLOT_SIZE + value.len)
+	{
+		return UPSERT_FULL;
+	}
+	h->value_heap_bottom -= (uint32_t)value.len;
+	copy_bytes(page + h->value_heap_bottom, value);
 	if (pos < h->record_count)
 	{
-		memmove(&slots[pos + 1], &slots[pos], (h->record_count - pos) * sizeof(LeafSlot));
+		memmove(page + slot_off(pos + 1), page + slot_off(pos), (size_t)(h->record_count - pos) * SLOT_SIZE);
 	}
-	slots[pos].time = time;
-	slots[pos].seq = seq;
-	slots[pos].value_offset = h->value_heap_bottom;
-	slots[pos].value_len = (uint16_t)vlen;
-	slots[pos]._pad = 0;
-
-	h->record_count++;
-	if (time < h->min_time) h->min_time = time;
-	if (time > h->max_time) h->max_time = time;
-
-	return CANDLEDB_OK;
+	slot_put(page, pos, time, seq, h->value_heap_bottom, (uint32_t)value.len);
+	h->record_count += 1;
+	leaf_widen_bounds(h, time);
+	return UPSERT_DONE;
 }
 
-static CandleDB_Status leaf_insert(uint8_t* page, uint64_t time, uint32_t seq, const void* value, size_t vlen)
-{
-	bool replaced;
-	return leaf_upsert(page, time, seq, value, vlen, false, &replaced);
-}
-
-/* Drop the first `n` records of a leaf, shifting the rest down. */
+/* Drops the first n records, shifting the rest down. */
 static void leaf_drop_front(uint8_t* page, uint32_t n)
 {
-	LeafHeader* h = (LeafHeader*)page;
-	uint32_t tail = h->record_count - n;
-	if (h->record_size)
+	leaf_header* h = (leaf_header*)page;
+	uint32_t count = leaf_count(page);
+	uint32_t tail;
+	CDB_CHECK(n <= count);
+	tail = count - n;
+	if (h->record_size != 0)
 	{
-		uint32_t R = h->record_size;
-		uint64_t* ts = leaf_ftimes(page);
-		uint32_t* sq = leaf_fseqs(page);
-		uint8_t* vs = leaf_fvals(page);
-		memmove(ts, &ts[n], (size_t)tail * 8);
-		memmove(sq, &sq[n], (size_t)tail * 4);
-		memmove(vs, vs + (size_t)n * R, (size_t)tail * R);
+		uint32_t r = h->record_size;
+		uint32_t cap = fixed_cap(r);
+		uint8_t* seqs = page + fixed_seqs_off(cap);
+		uint8_t* vals = page + fixed_vals_off(cap);
+		memmove(page + LEAF_HDR, page + LEAF_HDR + (size_t)8 * n, (size_t)tail * 8);
+		memmove(seqs, seqs + (size_t)4 * n, (size_t)tail * 4);
+		memmove(vals, vals + (size_t)n * r, (size_t)tail * r);
 	}
 	else
 	{
-		LeafSlot* ls = leaf_slots(page);
-		memmove(&ls[0], &ls[n], (size_t)tail * sizeof(LeafSlot));
+		memmove(page + slot_off(0), page + slot_off(n), (size_t)tail * SLOT_SIZE);
 	}
 	h->record_count = tail;
 }
 
-/* Remove one record. */
+/* Removes record pos. */
 static void leaf_erase(uint8_t* page, uint32_t pos)
 {
-	LeafHeader* h = (LeafHeader*)page;
-	uint32_t tail = h->record_count - pos - 1;
-	if (h->record_size)
+	leaf_header* h = (leaf_header*)page;
+	uint32_t count = leaf_count(page);
+	uint32_t tail;
+	CDB_CHECK(pos < count);
+	tail = count - pos - 1;
+	if (h->record_size != 0)
 	{
-		uint32_t R = h->record_size;
-		uint64_t* ts = leaf_ftimes(page);
-		uint32_t* sq = leaf_fseqs(page);
-		uint8_t* vs = leaf_fvals(page);
-		memmove(&ts[pos], &ts[pos + 1], (size_t)tail * 8);
-		memmove(&sq[pos], &sq[pos + 1], (size_t)tail * 4);
-		memmove(vs + (size_t)pos * R, vs + (size_t)(pos + 1) * R, (size_t)tail * R);
+		uint32_t r = h->record_size;
+		uint32_t cap = fixed_cap(r);
+		uint8_t* seqs = page + fixed_seqs_off(cap);
+		uint8_t* vals = page + fixed_vals_off(cap);
+		memmove(page + LEAF_HDR + (size_t)8 * pos, page + LEAF_HDR + (size_t)8 * (pos + 1), (size_t)tail * 8);
+		memmove(seqs + (size_t)4 * pos, seqs + (size_t)4 * (pos + 1), (size_t)tail * 4);
+		memmove(vals + (size_t)pos * r, vals + (size_t)(pos + 1) * r, (size_t)tail * r);
 	}
 	else
 	{
-		LeafSlot* ls = leaf_slots(page);
-		memmove(&ls[pos], &ls[pos + 1], (size_t)tail * sizeof(LeafSlot));
+		memmove(page + slot_off(pos), page + slot_off(pos + 1), (size_t)tail * SLOT_SIZE);
 	}
-	h->record_count--;
+	h->record_count = count - 1;
 }
 
-/* Refresh min_time/max_time from the records actually present. */
+/* Sets min_time and max_time from the records there are. */
 static void leaf_refresh_bounds(uint8_t* page)
 {
-	LeafHeader* h = (LeafHeader*)page;
-	if (h->record_count == 0)
+	leaf_header* h = (leaf_header*)page;
+	uint32_t count = leaf_count(page);
+	uint64_t t;
+	uint32_t s;
+	if (count == 0)
 	{
 		h->min_time = UINT64_MAX;
 		h->max_time = 0;
-		h->value_heap_bottom = CDB_PAGE_BODY;
+		h->value_heap_bottom = PAGE_BODY;
 		return;
 	}
-	uint64_t t;
-	uint32_t s;
 	leaf_key_at(page, 0, &t, &s);
 	h->min_time = t;
-	leaf_key_at(page, h->record_count - 1, &t, &s);
+	leaf_key_at(page, count - 1, &t, &s);
 	h->max_time = t;
 }
 
-/* Compact a variable-width leaf's value heap. No-op for fixed-width leaves,
- * which cannot fragment. Uses db->scratch_page to avoid a per-call malloc. */
-static CandleDB_Status leaf_compact(CandleDB* db, uint8_t* page)
+/* Compacts a variable-width leaf's value heap through the scratch page; fixed-width leaves cannot fragment. Every
+   value is checked and copied out before a slot changes, so a damaged leaf is refused untouched. */
+static dd_status leaf_compact(cdb_db* db, uint32_t leaf_pg, uint8_t* page)
 {
-	LeafHeader* h = (LeafHeader*)page;
-	if (h->record_size) return CANDLEDB_OK;
-	LeafSlot* slots = leaf_slots(page);
-	if (!db->scratch_page)
+	leaf_header* h = (leaf_header*)page;
+	uint32_t count = leaf_count(page);
+	uint32_t slots_end = (uint32_t)LEAF_HDR + count * (uint32_t)SLOT_SIZE;
+	uint32_t cursor = PAGE_BODY;
+	uint32_t i;
+	if (h->record_size != 0)
 	{
-#ifdef _WIN32
-		db->scratch_page = (uint8_t*)_aligned_malloc(CANDLEDB_PAGE_SIZE, 64);
-#else
-		if (posix_memalign((void**)&db->scratch_page, 64, CANDLEDB_PAGE_SIZE) != 0) db->scratch_page = NULL;
-#endif
-		if (!db->scratch_page) return CANDLEDB_ERROR;
+		return DD_OK;
 	}
-	uint8_t* tmp = db->scratch_page;
-	uint32_t cursor = CDB_PAGE_BODY;
-	for (uint32_t i = 0; i < h->record_count; i++)
+	for (i = 0; i < count; ++i)
 	{
-		uint16_t vl = slots[i].value_len;
-		cursor -= vl;
-		memcpy(tmp + cursor, page + slots[i].value_offset, vl);
-		slots[i].value_offset = cursor;
+		dd_view_u8 v;
+		if (!leaf_value(page, i, &v) || v.len > (size_t)(cursor - slots_end))
+		{
+			return note(db, DD_MALFORMED, leaf_pg, 0, "a record's value lies outside its leaf");
+		}
+		cursor -= (uint32_t)v.len;
+		copy_bytes(db->scratch + cursor, v);
 	}
-	memcpy(page + cursor, tmp + cursor, CDB_PAGE_BODY - cursor);
+	cursor = PAGE_BODY;
+	for (i = 0; i < count; ++i)
+	{
+		uint32_t len = slot_value_len(page, i);
+		cursor -= len;
+		slot_set_value(page, i, cursor, len);
+	}
+	memcpy(page + cursor, db->scratch + cursor, PAGE_BODY - cursor);
 	h->value_heap_bottom = cursor;
-	return CANDLEDB_OK;
+	return DD_OK;
 }
 
-/*============================================================================
- * Skip-list splice (insert new index node)
- *============================================================================*/
+/* ---- Splicing an index node in ------------------------------------------------------------------------------ */
 
-/* Splice a new node with given (level, first_time, leaf_page) using the
- * predecessor refs from a prior descend(). */
-static CandleDB_Status skiplist_splice(CandleDB* db, uint32_t root_pg, const DescentResult* desc, int level,
-                                       uint64_t first_time, uint32_t first_seq, uint32_t leaf_pg, uint64_t* out_new_ref)
+/* Links a new node for leaf_pg, whose first key is (first_time, first_seq), at level levels, after the predecessors
+   a descent found; and points the leaf back at it. */
+static dd_status skiplist_splice(cdb_db* db, uint32_t root_pg, const descent* desc, uint32_t level, uint64_t first_time,
+                                 uint32_t first_seq, uint32_t leaf_pg)
 {
-	uint64_t new_ref;
-	if (node_alloc_in_root(db, root_pg, &new_ref) != CANDLEDB_OK) return CANDLEDB_ERROR;
-
-	/* Initialize new node */
+	uint64_t new_ref = NODE_REF_NIL;
+	uint32_t np = 0;
+	uint8_t* nn;
+	uint8_t* rb;
+	uint8_t* lb;
+	root_page* root;
+	uint32_t i;
+	dd_status s = node_alloc_in_root(db, root_pg, &new_ref);
+	if (s != DD_OK)
 	{
-		uint32_t np;
-		SkipNode* nn = node_load(db, new_ref, &np);
-		if (!nn) return CANDLEDB_ERROR;
-		nn->first_time = first_time;
-		nn->first_seq = first_seq;
-		nn->leaf_page = leaf_pg;
-		nn->level = (uint8_t)level;
-		for (int i = 0; i < CANDLEDB_MAX_LEVEL; i++) nn->forward[i] = NODE_REF_NIL;
-		page_dirty(db, np);
-		page_unpin(db, np);
+		return s;
 	}
+	nn = node_load(db, new_ref, &np);
+	if (nn == NULL)
+	{
+		return pin_failure(db);
+	}
+	node_set_key(nn, first_time, first_seq);
+	put_u32(nn + NODE_LEAF_PAGE, leaf_pg);
+	nn[NODE_LEVEL] = (uint8_t)level;
+	memset(nn + NODE_LEVEL + 1, 0, 3);
+	for (i = 0; i < CDB_MAX_LEVEL; ++i)
+	{
+		node_set_forward(nn, i, NODE_REF_NIL);
+	}
+	page_dirty(db, np);
+	page_unpin(db, np);
 
-	/* Splice in: for each level in [0..level-1], set
-	 *   new_node.forward[i] = pred[i].forward[i]  (or root.head_forward[i])
-	 *   pred[i].forward[i] (or root.head_forward[i]) = new_ref
-	 */
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb) return CANDLEDB_ERROR;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
-
-	for (int i = 0; i < level; i++)
+	/* At each level up to its height: new.forward = pred.forward, pred.forward = new (the root's head for none). */
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)rb;
+	page_dirty(db, root_pg);
+	for (i = 0; i < level; ++i)
 	{
 		uint64_t pred = desc->pred_ref[i];
 		uint64_t old_next;
@@ -1899,1702 +2086,816 @@ static CandleDB_Status skiplist_splice(CandleDB* db, uint32_t root_pg, const Des
 		}
 		else
 		{
-			uint32_t pp;
-			SkipNode* pn = node_load(db, pred, &pp);
-			if (!pn)
+			uint32_t pp = 0;
+			uint8_t* pn = node_load(db, pred, &pp);
+			if (pn == NULL)
 			{
 				page_unpin(db, root_pg);
-				return CANDLEDB_ERROR;
+				return pin_failure(db);
 			}
-			old_next = pn->forward[i];
-			pn->forward[i] = new_ref;
+			old_next = node_forward(pn, i);
+			node_set_forward(pn, i, new_ref);
 			page_dirty(db, pp);
 			page_unpin(db, pp);
 		}
-		/* Set new_node.forward[i] = old_next */
-		uint32_t np;
-		SkipNode* nn = node_load(db, new_ref, &np);
-		if (!nn)
+		nn = node_load(db, new_ref, &np);
+		if (nn == NULL)
 		{
 			page_unpin(db, root_pg);
-			return CANDLEDB_ERROR;
+			return pin_failure(db);
 		}
-		nn->forward[i] = old_next;
+		node_set_forward(nn, i, old_next);
 		page_dirty(db, np);
 		page_unpin(db, np);
 	}
-
-	if ((uint8_t)level > root->current_max_level) root->current_max_level = (uint8_t)level;
-	page_dirty(db, root_pg);
+	if (level > root->current_max_level)
+	{
+		root->current_max_level = (uint8_t)level;
+	}
 	page_unpin(db, root_pg);
 
-	/* Set the leaf's back-pointer to this node */
+	lb = page_pin(db, leaf_pg);
+	if (lb == NULL)
 	{
-		uint8_t* lb = page_pin(db, leaf_pg);
-		if (!lb) return CANDLEDB_ERROR;
-		LeafHeader* lh = (LeafHeader*)lb;
-		lh->skiplist_node_ref = new_ref;
-		page_dirty(db, leaf_pg);
-		page_unpin(db, leaf_pg);
+		return pin_failure(db);
 	}
-
-	*out_new_ref = new_ref;
-	return CANDLEDB_OK;
-}
-
-/*============================================================================
- * Insert single record into a symbol's skip list
- *============================================================================*/
-
-static CandleDB_Status symbol_insert(CandleDB* db, uint32_t root_pg, uint64_t time, uint32_t seq, const void* value,
-                                     size_t vlen, bool overwrite, bool* replaced);
-
-/* Split a leaf into two equal halves around the median, return new leaf id. */
-static CandleDB_Status leaf_split(CandleDB* db, uint32_t root_pg, uint32_t leaf_pg, uint32_t* out_new_leaf_pg)
-{
-	uint8_t* lb = page_pin(db, leaf_pg);
-	if (!lb) return CANDLEDB_ERROR;
-	LeafHeader* lh = (LeafHeader*)lb;
-
-	uint32_t mid = lh->record_count / 2;
-
-	/* Allocate new leaf */
-	uint32_t new_pg;
-	if (page_alloc(db, &new_pg) != CANDLEDB_OK)
-	{
-		page_unpin(db, leaf_pg);
-		return CANDLEDB_ERROR;
-	}
-	uint8_t* nb = page_pin_zero(db, new_pg);
-	if (!nb)
-	{
-		page_unpin(db, leaf_pg);
-		return CANDLEDB_ERROR;
-	}
-	leaf_init(nb, lh->symbol, lh->record_size);
-	LeafHeader* nh = (LeafHeader*)nb;
-
-	/* Move records [mid..count) to the new leaf. */
-	uint32_t moved = lh->record_count - mid;
-	if (lh->record_size)
-	{
-		uint32_t R = lh->record_size;
-		memcpy(leaf_ftimes(nb), &leaf_ftimes(lb)[mid], (size_t)moved * 8);
-		memcpy(leaf_fseqs(nb), &leaf_fseqs(lb)[mid], (size_t)moved * 4);
-		memcpy(leaf_fvals(nb), leaf_fvals(lb) + (size_t)mid * R, (size_t)moved * R);
-	}
-	else
-	{
-		LeafSlot* ls = leaf_slots(lb);
-		LeafSlot* ns = leaf_slots(nb);
-		for (uint32_t i = mid; i < lh->record_count; i++)
-		{
-			uint16_t vl = ls[i].value_len;
-			nh->value_heap_bottom -= vl;
-			memcpy(nb + nh->value_heap_bottom, lb + ls[i].value_offset, vl);
-			ns[i - mid].time = ls[i].time;
-			ns[i - mid].seq = ls[i].seq;
-			ns[i - mid].value_offset = nh->value_heap_bottom;
-			ns[i - mid].value_len = vl;
-			ns[i - mid]._pad = 0;
-		}
-	}
-	nh->record_count = moved;
-	leaf_refresh_bounds(nb);
-
-	/* Truncate old leaf */
-	lh->record_count = mid;
-	leaf_refresh_bounds(lb);
-	if (leaf_compact(db, lb) != CANDLEDB_OK)
-	{
-		page_unpin(db, new_pg);
-		page_unpin(db, leaf_pg);
-		return CANDLEDB_ERROR;
-	}
-
-	/* Linked list splice: new_leaf goes after old_leaf */
-	nh->prev_leaf = leaf_pg;
-	nh->next_leaf = lh->next_leaf;
-	if (lh->next_leaf != CANDLEDB_INVALID_PAGE)
-	{
-		uint8_t* nx = page_pin(db, lh->next_leaf);
-		if (nx)
-		{
-			((LeafHeader*)nx)->prev_leaf = new_pg;
-			page_dirty(db, lh->next_leaf);
-			page_unpin(db, lh->next_leaf);
-		}
-	}
-	lh->next_leaf = new_pg;
-
-	/* Update symbol root: increment leaf_count, possibly update last_leaf */
-	{
-		uint8_t* rb = page_pin(db, root_pg);
-		if (rb)
-		{
-			SymbolRootPage* root = (SymbolRootPage*)rb;
-			root->leaf_count++;
-			if (root->last_leaf == leaf_pg) root->last_leaf = new_pg;
-			page_dirty(db, root_pg);
-			page_unpin(db, root_pg);
-		}
-	}
-
-	page_dirty(db, new_pg);
+	((leaf_header*)lb)->skiplist_node_ref = new_ref;
 	page_dirty(db, leaf_pg);
-	page_unpin(db, new_pg);
 	page_unpin(db, leaf_pg);
-
-	/* Add new index node for the new leaf at a random level */
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb) return CANDLEDB_ERROR;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
-	int new_level = random_level(root);
-	page_unpin(db, root_pg);
-
-	/* Descend with the new leaf's first key */
-	DescentResult d;
-	uint64_t new_first;
-	uint32_t new_first_seq;
-	{
-		uint8_t* nb2 = page_pin(db, new_pg);
-		if (!nb2) return CANDLEDB_ERROR;
-		leaf_key_at(nb2, 0, &new_first, &new_first_seq);
-		page_unpin(db, new_pg);
-	}
-	if (descend(db, root_pg, new_first, new_first_seq, &d) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	uint64_t new_ref;
-	if (skiplist_splice(db, root_pg, &d, new_level, new_first, new_first_seq, new_pg, &new_ref) != CANDLEDB_OK)
-		return CANDLEDB_ERROR;
-
-	*out_new_leaf_pg = new_pg;
-	return CANDLEDB_OK;
+	return DD_OK;
 }
 
-static CandleDB_Status symbol_insert(CandleDB* db, uint32_t root_pg, uint64_t time, uint32_t seq, const void* value,
-                                     size_t vlen, bool overwrite, bool* replaced)
+/* ---- Inserting a record ------------------------------------------------------------------------------------- */
+
+/* Counts one more record of the symbol, at time. */
+static dd_status root_count_insert(cdb_db* db, uint32_t root_pg, uint64_t time)
 {
-	*replaced = false;
-
-	/* Empty symbol? */
-	{
-		uint8_t* rb = page_pin(db, root_pg);
-		if (!rb) return CANDLEDB_ERROR;
-		SymbolRootPage* root = (SymbolRootPage*)rb;
-		if (root->first_leaf == CANDLEDB_INVALID_PAGE)
-		{
-			/* Create the very first leaf */
-			uint32_t leaf_pg;
-			if (page_alloc(db, &leaf_pg) != CANDLEDB_OK)
-			{
-				page_unpin(db, root_pg);
-				return CANDLEDB_ERROR;
-			}
-			uint8_t* lb = page_pin_zero(db, leaf_pg);
-			if (!lb)
-			{
-				page_unpin(db, root_pg);
-				return CANDLEDB_ERROR;
-			}
-			leaf_init(lb, root->symbol, root->record_size);
-			CandleDB_Status st = leaf_insert(lb, time, seq, value, vlen);
-			page_dirty(db, leaf_pg);
-			page_unpin(db, leaf_pg);
-			if (st != CANDLEDB_OK)
-			{
-				page_unpin(db, root_pg);
-				return st;
-			}
-
-			root->first_leaf = leaf_pg;
-			root->last_leaf = leaf_pg;
-			root->leaf_count = 1;
-			root->record_count = 1;
-			root->min_time = time;
-			root->max_time = time;
-			page_dirty(db, root_pg);
-			page_unpin(db, root_pg);
-
-			/* Splice into skip list at level 1 (always include lvl 0) */
-			int new_level;
-			{
-				uint8_t* rb2 = page_pin(db, root_pg);
-				SymbolRootPage* r2 = (SymbolRootPage*)rb2;
-				new_level = random_level(r2);
-				page_dirty(db, root_pg);
-				page_unpin(db, root_pg);
-			}
-			DescentResult d;
-			for (int i = 0; i < CANDLEDB_MAX_LEVEL; i++) d.pred_ref[i] = NODE_REF_NIL;
-			d.leaf_page = CANDLEDB_INVALID_PAGE;
-			uint64_t new_ref;
-			return skiplist_splice(db, root_pg, &d, new_level, time, seq, leaf_pg, &new_ref);
-		}
-		page_unpin(db, root_pg);
-	}
-
-	/* Append fast path. Ingest is overwhelmingly sorted, so try the tail
-	 * leaf before paying for a descent. */
-	{
-		uint32_t tail;
-		{
-			uint8_t* rb = page_pin(db, root_pg);
-			if (!rb) return CANDLEDB_ERROR;
-			tail = ((SymbolRootPage*)rb)->last_leaf;
-			page_unpin(db, root_pg);
-		}
-		if (tail != CANDLEDB_INVALID_PAGE)
-		{
-			uint8_t* tb = page_pin(db, tail);
-			if (!tb) return CANDLEDB_ERROR;
-			LeafHeader* th = (LeafHeader*)tb;
-			bool placed = false;
-			if (th->record_count > 0 && th->next_leaf == CANDLEDB_INVALID_PAGE)
-			{
-				uint64_t lt;
-				uint32_t lsq;
-				leaf_key_at(tb, th->record_count - 1, &lt, &lsq);
-				if (key_cmp(time, seq, lt, lsq) > 0 &&
-				    leaf_upsert(tb, time, seq, value, vlen, overwrite, replaced) == CANDLEDB_OK)
-				{
-					page_dirty(db, tail);
-					placed = true;
-				}
-			}
-			page_unpin(db, tail);
-			if (placed)
-			{
-				uint8_t* rb = page_pin(db, root_pg);
-				if (!rb) return CANDLEDB_ERROR;
-				SymbolRootPage* root = (SymbolRootPage*)rb;
-				root->record_count++;
-				if (time < root->min_time) root->min_time = time;
-				if (time > root->max_time) root->max_time = time;
-				page_dirty(db, root_pg);
-				page_unpin(db, root_pg);
-				return CANDLEDB_OK;
-			}
-		}
-	}
-
-	/* General case: descend, find target leaf */
-	DescentResult d;
-	if (descend(db, root_pg, time, seq, &d) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	uint32_t leaf_pg = d.leaf_page;
-	if (leaf_pg == CANDLEDB_INVALID_PAGE)
-	{
-		/* key precedes the first leaf's first key — use first_leaf */
-		uint8_t* rb = page_pin(db, root_pg);
-		leaf_pg = ((SymbolRootPage*)rb)->first_leaf;
-		page_unpin(db, root_pg);
-	}
-
-	/* Try insert */
-	uint8_t* lb = page_pin(db, leaf_pg);
-	if (!lb) return CANDLEDB_ERROR;
-	LeafHeader* lh = (LeafHeader*)lb;
-
-	bool after_last = false;
-	bool has_room;
-	if (lh->record_count > 0)
-	{
-		uint64_t lt;
-		uint32_t lsq;
-		leaf_key_at(lb, lh->record_count - 1, &lt, &lsq);
-		after_last = key_cmp(time, seq, lt, lsq) > 0;
-	}
-	has_room = lh->record_size ? (lh->record_count < LEAF_FIXED_CAP(lh->record_size))
-	                           : (leaf_free_space(lh) >= LEAF_SLOT_SIZE + vlen);
-
-	/* Fast append path: if the key sorts after everything in the last leaf
-	 * and that leaf is full, start a new leaf instead of splitting. */
-	if (after_last && !has_room && lh->next_leaf == CANDLEDB_INVALID_PAGE)
-	{
-		uint32_t rec_size = lh->record_size;
-		uint64_t sym = lh->symbol;
-		page_unpin(db, leaf_pg);
-
-		uint32_t new_pg;
-		if (page_alloc(db, &new_pg) != CANDLEDB_OK) return CANDLEDB_ERROR;
-		uint8_t* nb = page_pin_zero(db, new_pg);
-		if (!nb) return CANDLEDB_ERROR;
-		leaf_init(nb, sym, rec_size);
-		CandleDB_Status st = leaf_insert(nb, time, seq, value, vlen);
-		((LeafHeader*)nb)->prev_leaf = leaf_pg;
-		page_dirty(db, new_pg);
-		page_unpin(db, new_pg);
-		if (st != CANDLEDB_OK) return st;
-
-		/* Link old leaf -> new */
-		uint8_t* lb2 = page_pin(db, leaf_pg);
-		((LeafHeader*)lb2)->next_leaf = new_pg;
-		page_dirty(db, leaf_pg);
-		page_unpin(db, leaf_pg);
-
-		/* Update root */
-		uint8_t* rb = page_pin(db, root_pg);
-		SymbolRootPage* root = (SymbolRootPage*)rb;
-		root->leaf_count++;
-		root->record_count++;
-		root->last_leaf = new_pg;
-		if (time > root->max_time) root->max_time = time;
-		if (time < root->min_time) root->min_time = time;
-		int new_level = random_level(root);
-		page_dirty(db, root_pg);
-		page_unpin(db, root_pg);
-
-		/* Splice index node */
-		DescentResult d2;
-		if (descend(db, root_pg, time, seq, &d2) != CANDLEDB_OK) return CANDLEDB_ERROR;
-		uint64_t new_ref;
-		return skiplist_splice(db, root_pg, &d2, new_level, time, seq, new_pg, &new_ref);
-	}
-
-	CandleDB_Status st = leaf_upsert(lb, time, seq, value, vlen, overwrite, replaced);
-	if (st == CANDLEDB_OK)
-	{
-		page_dirty(db, leaf_pg);
-		page_unpin(db, leaf_pg);
-		if (*replaced) return CANDLEDB_OK;
-		/* Update root */
-		uint8_t* rb = page_pin(db, root_pg);
-		SymbolRootPage* root = (SymbolRootPage*)rb;
-		root->record_count++;
-		if (time < root->min_time) root->min_time = time;
-		if (time > root->max_time) root->max_time = time;
-		page_dirty(db, root_pg);
-		page_unpin(db, root_pg);
-		return CANDLEDB_OK;
-	}
-	if (st != CANDLEDB_FULL)
-	{
-		page_unpin(db, leaf_pg);
-		return st;
-	}
-	/* Full → split */
-	page_unpin(db, leaf_pg);
-
-	uint32_t new_pg;
-	if (leaf_split(db, root_pg, leaf_pg, &new_pg) != CANDLEDB_OK) return CANDLEDB_ERROR;
-
-	/* Now retry insert (decide which half) */
-	uint8_t* lb2 = page_pin(db, leaf_pg);
-	LeafHeader* lh2 = (LeafHeader*)lb2;
-	uint32_t target = leaf_pg;
-	if (lh2->record_count > 0)
-	{
-		uint64_t lt;
-		uint32_t lsq;
-		leaf_key_at(lb2, lh2->record_count - 1, &lt, &lsq);
-		if (key_cmp(time, seq, lt, lsq) > 0) target = new_pg;
-	}
-	page_unpin(db, leaf_pg);
-
-	uint8_t* tb = page_pin(db, target);
-	if (!tb) return CANDLEDB_ERROR;
-	CandleDB_Status st2 = leaf_upsert(tb, time, seq, value, vlen, overwrite, replaced);
-	page_dirty(db, target);
-	page_unpin(db, target);
-	if (st2 != CANDLEDB_OK) return st2;
-	if (*replaced) return CANDLEDB_OK;
-
-	/* Update root */
 	uint8_t* rb = page_pin(db, root_pg);
-	SymbolRootPage* root = (SymbolRootPage*)rb;
-	root->record_count++;
-	if (time < root->min_time) root->min_time = time;
-	if (time > root->max_time) root->max_time = time;
+	root_page* root;
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)rb;
+	root->record_count += 1;
+	if (time < root->min_time)
+	{
+		root->min_time = time;
+	}
+	if (time > root->max_time)
+	{
+		root->max_time = time;
+	}
 	page_dirty(db, root_pg);
 	page_unpin(db, root_pg);
-	return CANDLEDB_OK;
+	return DD_OK;
 }
 
-/*============================================================================
- * Delete
- *============================================================================*/
-
-/* Unlink a node from every level of the skip list. Node slots are never
- * recycled, so the slot itself is left behind. */
-static CandleDB_Status skiplist_unlink(CandleDB* db, uint32_t root_pg, uint64_t node_ref, uint64_t first_time,
-                                       uint32_t first_seq)
+static dd_status leaf_rekey(cdb_db* db, uint64_t ref, uint64_t time, uint32_t seq)
 {
-	if (node_ref == NODE_REF_NIL) return CANDLEDB_OK;
-
-	DescentResult d;
-	if (descend_ex(db, root_pg, first_time, first_seq, true, &d) != CANDLEDB_OK) return CANDLEDB_ERROR;
-
-	int level = 0;
-	uint64_t fwd[CANDLEDB_MAX_LEVEL];
+	uint32_t np = 0;
+	uint8_t* nn = node_load(db, ref, &np);
+	if (nn == NULL)
 	{
-		uint32_t np;
-		SkipNode* nn = node_load(db, node_ref, &np);
-		if (!nn) return CANDLEDB_ERROR;
-		level = nn->level;
-		memcpy(fwd, nn->forward, sizeof(fwd));
-		nn->leaf_page = CANDLEDB_INVALID_PAGE;
-		page_dirty(db, np);
-		page_unpin(db, np);
+		return pin_failure(db);
+	}
+	node_set_key(nn, time, seq);
+	page_dirty(db, np);
+	page_unpin(db, np);
+	return DD_OK;
+}
+
+/* Hooks an already populated leaf into the chain and index. The new leaf already knows both neighbours. */
+static dd_status leaf_link_after(cdb_db* db, uint32_t root_pg, uint32_t pg, uint32_t prev, uint32_t next, uint64_t time,
+                                 uint32_t seq)
+{
+	descent d;
+	uint8_t* b = page_pin(db, prev);
+	root_page* root;
+	uint32_t level;
+	dd_status s;
+	if (b == NULL)
+	{
+		return pin_failure(db);
+	}
+	((leaf_header*)b)->next_leaf = pg;
+	page_dirty(db, prev);
+	page_unpin(db, prev);
+	if (next != CDB_INVALID_PAGE)
+	{
+		b = page_pin(db, next);
+		if (b == NULL)
+		{
+			return pin_failure(db);
+		}
+		((leaf_header*)b)->prev_leaf = pg;
+		page_dirty(db, next);
+		page_unpin(db, next);
+	}
+	b = page_pin(db, root_pg);
+	if (b == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)b;
+	root->leaf_count += 1;
+	if (root->last_leaf == prev)
+	{
+		root->last_leaf = pg;
+	}
+	level = random_level(root);
+	page_dirty(db, root_pg);
+	page_unpin(db, root_pg);
+	s = descend(db, root_pg, time, seq, &d);
+	return s == DD_OK ? skiplist_splice(db, root_pg, &d, level, time, seq, pg) : s;
+}
+
+typedef struct leaf_repack
+{
+	uint64_t time;
+	dd_view_u8 value;
+	uint32_t seq;
+	uint32_t at;
+	uint32_t count;
+	uint32_t next;
+	bool replaced;
+} leaf_repack;
+
+/* Fills one output leaf from the sorted stream of old records plus the pending put. */
+static dd_status leaf_repack_part(cdb_db* db, uint8_t* page, leaf_repack* put)
+{
+	while (put->next < put->count)
+	{
+		uint64_t time = put->time;
+		uint32_t seq = put->seq;
+		dd_view_u8 value = put->value;
+		bool replaced = false;
+		upsert_result r;
+		if (put->next != put->at)
+		{
+			uint32_t idx = put->next - (uint32_t)(put->next > put->at && !put->replaced);
+			if (!leaf_value(db->scratch, idx, &value))
+			{
+				return upsert_failure(db, UPSERT_DAMAGED);
+			}
+			leaf_key_at(db->scratch, idx, &time, &seq);
+		}
+		if (!leaf_has_room((const leaf_header*)page, value.len))
+		{
+			return leaf_count(page) == 0 ? upsert_failure(db, UPSERT_DAMAGED) : DD_OK;
+		}
+		r = leaf_upsert(page, time, seq, value, false, &replaced);
+		if (r != UPSERT_DONE)
+		{
+			return upsert_failure(db, r);
+		}
+		put->next += 1;
+	}
+	return DD_OK;
+}
+
+/* Repack by bytes including the pending put, rather than dividing the old rows by count. The old rows fit in their
+   original page, and the pending value fits in an empty page, so even an insertion between two large values
+   needs at most three leaves. */
+static dd_status leaf_repack_put(cdb_db* db, uint32_t root_pg, uint32_t leaf_pg, uint64_t time, uint32_t seq,
+                                 dd_view_u8 value, bool* replaced)
+{
+	uint8_t* b = page_pin(db, leaf_pg);
+	leaf_header old;
+	leaf_repack put = {.time = time, .value = value, .seq = seq};
+	uint32_t prev;
+	uint32_t pg = leaf_pg;
+	dd_status s = DD_OK;
+	if (b == NULL)
+	{
+		return pin_failure(db);
+	}
+	old = *(const leaf_header*)b;
+	memcpy(db->scratch, b, PAGE_BODY);
+	put.at = leaf_find(db->scratch, time, seq, &put.replaced);
+	put.count = old.record_count + (uint32_t)!put.replaced;
+	*replaced = put.replaced;
+	prev = old.prev_leaf;
+	for (;;)
+	{
+		leaf_header* h = (leaf_header*)b;
+		uint64_t first = 0;
+		uint32_t first_seq = 0;
+		leaf_init(b, old.symbol, old.record_size);
+		h->prev_leaf = prev;
+		h->next_leaf = old.next_leaf;
+		h->skiplist_node_ref = pg == leaf_pg ? old.skiplist_node_ref : NODE_REF_NIL;
+		page_dirty(db, pg);
+		s = leaf_repack_part(db, b, &put);
+		if (s == DD_OK)
+		{
+			leaf_key_at(b, 0, &first, &first_seq);
+		}
+		page_unpin(db, pg);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		s = pg == leaf_pg ? leaf_rekey(db, old.skiplist_node_ref, first, first_seq)
+		                  : leaf_link_after(db, root_pg, pg, prev, old.next_leaf, first, first_seq);
+		if (s != DD_OK || put.next == put.count)
+		{
+			return s;
+		}
+		prev = pg;
+		s = page_alloc(db, &pg);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		b = page_pin_zero(db, pg);
+		if (b == NULL)
+		{
+			return pin_failure(db);
+		}
+	}
+}
+
+/* Starts a symbol's first leaf with one record. */
+static dd_status symbol_insert_first(cdb_db* db, uint32_t root_pg, uint64_t time, uint32_t seq, dd_view_u8 value)
+{
+	uint8_t* rb = page_pin(db, root_pg);
+	root_page* root;
+	uint32_t leaf_pg = 0;
+	uint8_t* lb;
+	bool replaced = false;
+	upsert_result r;
+	uint32_t level = 1;
+	descent d;
+	uint32_t i;
+	dd_status s;
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)rb;
+	s = page_alloc(db, &leaf_pg);
+	if (s != DD_OK)
+	{
+		page_unpin(db, root_pg);
+		return s;
+	}
+	lb = page_pin_zero(db, leaf_pg);
+	if (lb == NULL)
+	{
+		page_unpin(db, root_pg);
+		return pin_failure(db);
+	}
+	leaf_init(lb, root->symbol, root->record_size);
+	r = leaf_upsert(lb, time, seq, value, false, &replaced);
+	page_dirty(db, leaf_pg);
+	page_unpin(db, leaf_pg);
+	if (r != UPSERT_DONE)
+	{
+		page_unpin(db, root_pg);
+		return upsert_failure(db, r);
+	}
+	root->first_leaf = leaf_pg;
+	root->last_leaf = leaf_pg;
+	root->leaf_count = 1;
+	root->record_count = 1;
+	root->min_time = time;
+	root->max_time = time;
+	level = random_level(root);
+	page_dirty(db, root_pg);
+	page_unpin(db, root_pg);
+	for (i = 0; i < CDB_MAX_LEVEL; ++i)
+	{
+		d.pred_ref[i] = NODE_REF_NIL;
+	}
+	d.leaf_page = CDB_INVALID_PAGE;
+	return skiplist_splice(db, root_pg, &d, level, time, seq, leaf_pg);
+}
+
+/* Appends a record past the end of the symbol in a new last leaf, after a full last leaf_pg, instead of splitting
+   it: sorted ingest fills leaves completely. */
+static dd_status symbol_append_leaf(cdb_db* db, uint32_t root_pg, uint32_t leaf_pg, uint64_t symbol,
+                                    uint32_t record_size, uint64_t time, uint32_t seq, dd_view_u8 value)
+{
+	uint32_t new_pg = 0;
+	uint8_t* nb;
+	bool replaced = false;
+	upsert_result r;
+	dd_status s = page_alloc(db, &new_pg);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	nb = page_pin_zero(db, new_pg);
+	if (nb == NULL)
+	{
+		return pin_failure(db);
+	}
+	leaf_init(nb, symbol, record_size);
+	r = leaf_upsert(nb, time, seq, value, false, &replaced);
+	((leaf_header*)nb)->prev_leaf = leaf_pg;
+	page_dirty(db, new_pg);
+	page_unpin(db, new_pg);
+	if (r != UPSERT_DONE)
+	{
+		return upsert_failure(db, r);
+	}
+	s = leaf_link_after(db, root_pg, new_pg, leaf_pg, CDB_INVALID_PAGE, time, seq);
+	return s == DD_OK ? root_count_insert(db, root_pg, time) : s;
+}
+
+/* Inserts (time, seq, value) into a symbol's skip list; with overwrite an existing key is replaced, and *replaced
+   says so. */
+static dd_status symbol_insert(cdb_db* db, uint32_t root_pg, uint64_t time, uint32_t seq, dd_view_u8 value,
+                               bool overwrite, bool* replaced)
+{
+	uint8_t* rb;
+	uint32_t first;
+	uint32_t tail;
+	uint32_t leaf_pg;
+	uint8_t* lb;
+	leaf_header* lh;
+	bool after_last = false;
+	bool before_first = false;
+	upsert_result r;
+	descent d;
+	dd_status s;
+	*replaced = false;
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	first = ((const root_page*)rb)->first_leaf;
+	tail = ((const root_page*)rb)->last_leaf;
+	page_unpin(db, root_pg);
+	if (first == CDB_INVALID_PAGE)
+	{
+		return symbol_insert_first(db, root_pg, time, seq, value);
 	}
 
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb) return CANDLEDB_ERROR;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
+	/* Ingest is overwhelmingly sorted, so try the last leaf before paying for a descent. */
+	if (tail != CDB_INVALID_PAGE)
+	{
+		uint8_t* tb = page_pin(db, tail);
+		const leaf_header* th;
+		bool placed = false;
+		if (tb == NULL)
+		{
+			return pin_failure(db);
+		}
+		th = (const leaf_header*)tb;
+		if (leaf_count(tb) > 0 && th->next_leaf == CDB_INVALID_PAGE)
+		{
+			uint64_t lt;
+			uint32_t lsq;
+			leaf_key_at(tb, leaf_count(tb) - 1, &lt, &lsq);
+			if (key_cmp(time, seq, lt, lsq) > 0 &&
+			    leaf_upsert(tb, time, seq, value, overwrite, replaced) == UPSERT_DONE)
+			{
+				page_dirty(db, tail);
+				placed = true;
+			}
+		}
+		page_unpin(db, tail);
+		if (placed)
+		{
+			return root_count_insert(db, root_pg, time);
+		}
+	}
 
-	for (int i = 0; i < level; i++)
+	s = descend(db, root_pg, time, seq, &d);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	leaf_pg = d.leaf_page != CDB_INVALID_PAGE ? d.leaf_page : first;
+	lb = page_pin(db, leaf_pg);
+	if (lb == NULL)
+	{
+		return pin_failure(db);
+	}
+	lh = (leaf_header*)lb;
+	if (leaf_count(lb) > 0)
+	{
+		uint64_t lt;
+		uint32_t lsq;
+		leaf_key_at(lb, leaf_count(lb) - 1, &lt, &lsq);
+		after_last = key_cmp(time, seq, lt, lsq) > 0;
+		leaf_key_at(lb, 0, &lt, &lsq);
+		before_first = key_cmp(time, seq, lt, lsq) < 0;
+	}
+
+	/* Past everything in a full last leaf: start a new leaf rather than split. */
+	if (after_last && !leaf_has_room(lh, value.len) && lh->next_leaf == CDB_INVALID_PAGE)
+	{
+		uint32_t record_size = lh->record_size;
+		uint64_t symbol = lh->symbol;
+		page_unpin(db, leaf_pg);
+		return symbol_append_leaf(db, root_pg, leaf_pg, symbol, record_size, time, seq, value);
+	}
+
+	r = leaf_upsert(lb, time, seq, value, overwrite, replaced);
+	if (r == UPSERT_DONE)
+	{
+		uint64_t ref = lh->skiplist_node_ref;
+		page_dirty(db, leaf_pg);
+		page_unpin(db, leaf_pg);
+		if (before_first)
+		{
+			s = leaf_rekey(db, ref, time, seq);
+			if (s != DD_OK)
+			{
+				return s;
+			}
+		}
+		return *replaced ? DD_OK : root_count_insert(db, root_pg, time);
+	}
+	page_unpin(db, leaf_pg);
+	if (r != UPSERT_FULL)
+	{
+		return upsert_failure(db, r);
+	}
+
+	s = leaf_repack_put(db, root_pg, leaf_pg, time, seq, value, replaced);
+	return s == DD_OK && !*replaced ? root_count_insert(db, root_pg, time) : s;
+}
+
+/* ---- Deleting ----------------------------------------------------------------------------------------------- */
+
+static void root_recompute_level(root_page* root)
+{
+	uint8_t level = 1;
+	int32_t i;
+	for (i = CDB_MAX_LEVEL - 1; i >= 0; --i)
+	{
+		if (root->head_forward[i] != NODE_REF_NIL)
+		{
+			level = (uint8_t)(i + 1);
+			break;
+		}
+	}
+	root->current_max_level = level;
+}
+
+/* Unlinks a node from every level of its skip list. Node slots are never reused, so the slot stays behind. */
+static dd_status skiplist_unlink(cdb_db* db, uint32_t root_pg, uint64_t ref, uint64_t first_time, uint32_t first_seq)
+{
+	uint64_t fwd[CDB_MAX_LEVEL];
+	uint32_t level;
+	uint32_t np = 0;
+	uint8_t* nn;
+	uint8_t* rb;
+	root_page* root;
+	descent d;
+	uint32_t i;
+	dd_status s;
+	if (ref == NODE_REF_NIL)
+	{
+		return DD_OK;
+	}
+	s = descend_ex(db, root_pg, first_time, first_seq, true, &d);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	nn = node_load(db, ref, &np);
+	if (nn == NULL)
+	{
+		return pin_failure(db);
+	}
+	level = node_level(nn);
+	for (i = 0; i < CDB_MAX_LEVEL; ++i)
+	{
+		fwd[i] = node_forward(nn, i);
+	}
+	put_u32(nn + NODE_LEAF_PAGE, CDB_INVALID_PAGE);
+	page_dirty(db, np);
+	page_unpin(db, np);
+
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)rb;
+	page_dirty(db, root_pg);
+	for (i = 0; i < level; ++i)
 	{
 		uint64_t pred = d.pred_ref[i];
 		if (pred == NODE_REF_NIL)
 		{
-			if (root->head_forward[i] == node_ref) root->head_forward[i] = fwd[i];
+			if (root->head_forward[i] == ref)
+			{
+				root->head_forward[i] = fwd[i];
+			}
 		}
 		else
 		{
-			uint32_t pp;
-			SkipNode* pn = node_load(db, pred, &pp);
-			if (!pn)
+			uint32_t pp = 0;
+			uint8_t* pn = node_load(db, pred, &pp);
+			if (pn == NULL)
 			{
 				page_unpin(db, root_pg);
-				return CANDLEDB_ERROR;
+				return pin_failure(db);
 			}
-			if (pn->forward[i] == node_ref)
+			if (node_forward(pn, i) == ref)
 			{
-				pn->forward[i] = fwd[i];
+				node_set_forward(pn, i, fwd[i]);
 				page_dirty(db, pp);
 			}
 			page_unpin(db, pp);
 		}
 	}
-
-	uint8_t mxlvl = 1;
-	for (int i = CANDLEDB_MAX_LEVEL - 1; i >= 0; i--)
-	{
-		if (root->head_forward[i] != NODE_REF_NIL)
-		{
-			mxlvl = (uint8_t)(i + 1);
-			break;
-		}
-	}
-	root->current_max_level = mxlvl;
-	page_dirty(db, root_pg);
+	root_recompute_level(root);
 	page_unpin(db, root_pg);
-	return CANDLEDB_OK;
+	return DD_OK;
 }
 
-/* Drop an emptied leaf from the index, the leaf chain and the file. */
-static CandleDB_Status leaf_unlink(CandleDB* db, uint32_t root_pg, uint32_t leaf_pg)
+/* Drops an emptied leaf from the index, the leaf chain and the file. */
+static dd_status leaf_unlink(cdb_db* db, uint32_t root_pg, uint32_t leaf_pg)
 {
-	uint32_t prev, next;
-	uint64_t node_ref;
+	uint32_t prev;
+	uint32_t next;
+	uint64_t ref;
+	uint8_t* lb = page_pin(db, leaf_pg);
+	uint8_t* rb;
+	root_page* root;
+	dd_status s;
+	if (lb == NULL)
 	{
-		uint8_t* lb = page_pin(db, leaf_pg);
-		if (!lb) return CANDLEDB_ERROR;
-		LeafHeader* lh = (LeafHeader*)lb;
-		prev = lh->prev_leaf;
-		next = lh->next_leaf;
-		node_ref = lh->skiplist_node_ref;
-		page_unpin(db, leaf_pg);
+		return pin_failure(db);
 	}
-
-	if (node_ref != NODE_REF_NIL)
+	prev = ((const leaf_header*)lb)->prev_leaf;
+	next = ((const leaf_header*)lb)->next_leaf;
+	ref = ((const leaf_header*)lb)->skiplist_node_ref;
+	page_unpin(db, leaf_pg);
+	if (ref != NODE_REF_NIL)
 	{
+		uint32_t np = 0;
+		uint8_t* nn = node_load(db, ref, &np);
 		uint64_t ft;
 		uint32_t fs;
-		uint32_t np;
-		SkipNode* nn = node_load(db, node_ref, &np);
-		if (!nn) return CANDLEDB_ERROR;
-		ft = nn->first_time;
-		fs = nn->first_seq;
+		if (nn == NULL)
+		{
+			return pin_failure(db);
+		}
+		ft = node_first_time(nn);
+		fs = node_first_seq(nn);
 		page_unpin(db, np);
-		if (skiplist_unlink(db, root_pg, node_ref, ft, fs) != CANDLEDB_OK) return CANDLEDB_ERROR;
+		s = skiplist_unlink(db, root_pg, ref, ft, fs);
+		if (s != DD_OK)
+		{
+			return s;
+		}
 	}
-
-	if (prev != CANDLEDB_INVALID_PAGE)
+	if (prev != CDB_INVALID_PAGE)
 	{
 		uint8_t* pb = page_pin(db, prev);
-		if (!pb) return CANDLEDB_ERROR;
-		((LeafHeader*)pb)->next_leaf = next;
+		if (pb == NULL)
+		{
+			return pin_failure(db);
+		}
+		((leaf_header*)pb)->next_leaf = next;
 		page_dirty(db, prev);
 		page_unpin(db, prev);
 	}
-	if (next != CANDLEDB_INVALID_PAGE)
+	if (next != CDB_INVALID_PAGE)
 	{
-		uint8_t* nb = page_pin(db, next);
-		if (!nb) return CANDLEDB_ERROR;
-		((LeafHeader*)nb)->prev_leaf = prev;
+		uint8_t* xb = page_pin(db, next);
+		if (xb == NULL)
+		{
+			return pin_failure(db);
+		}
+		((leaf_header*)xb)->prev_leaf = prev;
 		page_dirty(db, next);
 		page_unpin(db, next);
 	}
-
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb) return CANDLEDB_ERROR;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
-	if (root->first_leaf == leaf_pg) root->first_leaf = next;
-	if (root->last_leaf == leaf_pg) root->last_leaf = prev;
-	if (root->leaf_count) root->leaf_count--;
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)rb;
+	if (root->first_leaf == leaf_pg)
+	{
+		root->first_leaf = next;
+	}
+	if (root->last_leaf == leaf_pg)
+	{
+		root->last_leaf = prev;
+	}
+	if (root->leaf_count > 0)
+	{
+		root->leaf_count -= 1;
+	}
 	page_dirty(db, root_pg);
 	page_unpin(db, root_pg);
-
 	return page_free(db, leaf_pg);
 }
 
-static CandleDB_Status symbol_delete(CandleDB* db, uint32_t root_pg, uint64_t time, uint32_t seq)
+/* A time bound of a leaf, read through a pin. */
+static dd_status leaf_time_bound(cdb_db* db, uint32_t leaf_pg, bool max, uint64_t* out)
 {
-	DescentResult d;
-	if (descend(db, root_pg, time, seq, &d) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	uint32_t leaf_pg = d.leaf_page;
-	if (leaf_pg == CANDLEDB_INVALID_PAGE) return CANDLEDB_NOT_FOUND;
-
 	uint8_t* lb = page_pin(db, leaf_pg);
-	if (!lb) return CANDLEDB_ERROR;
-	LeafHeader* lh = (LeafHeader*)lb;
-	bool exact;
-	uint32_t pos = leaf_find(lb, time, seq, &exact);
+	if (lb == NULL)
+	{
+		return pin_failure(db);
+	}
+	*out = max ? ((const leaf_header*)lb)->max_time : ((const leaf_header*)lb)->min_time;
+	page_unpin(db, leaf_pg);
+	return DD_OK;
+}
+
+/* Deletes the record at (time, seq): DD_NOT_FOUND when there is none. */
+static dd_status symbol_delete(cdb_db* db, uint32_t root_pg, uint64_t time, uint32_t seq)
+{
+	descent d;
+	uint32_t leaf_pg;
+	uint8_t* lb;
+	uint8_t* rb;
+	root_page* root;
+	bool exact = false;
+	uint32_t pos;
+	bool now_empty;
+	uint64_t new_first_time = 0;
+	uint32_t new_first_seq = 0;
+	uint64_t ref;
+	dd_status s = descend(db, root_pg, time, seq, &d);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	leaf_pg = d.leaf_page;
+	if (leaf_pg == CDB_INVALID_PAGE)
+	{
+		return DD_NOT_FOUND;
+	}
+	lb = page_pin(db, leaf_pg);
+	if (lb == NULL)
+	{
+		return pin_failure(db);
+	}
+	if (leaf_damaged(lb))
+	{
+		page_unpin(db, leaf_pg);
+		return note(db, DD_MALFORMED, leaf_pg, 0, "the leaf header does not fit its layout");
+	}
+	pos = leaf_find(lb, time, seq, &exact);
 	if (!exact)
 	{
 		page_unpin(db, leaf_pg);
-		return CANDLEDB_NOT_FOUND;
+		return DD_NOT_FOUND;
 	}
-
+	page_dirty(db, leaf_pg);
 	leaf_erase(lb, pos);
-
-	bool now_empty = (lh->record_count == 0);
-	uint64_t new_first_time = 0;
-	uint32_t new_first_seq = 0;
+	now_empty = leaf_count(lb) == 0;
 	leaf_refresh_bounds(lb);
 	if (!now_empty)
 	{
 		leaf_key_at(lb, 0, &new_first_time, &new_first_seq);
-		(void)leaf_compact(db, lb);
+		s = leaf_compact(db, leaf_pg, lb);
 	}
-	uint64_t node_ref = lh->skiplist_node_ref;
-	page_dirty(db, leaf_pg);
+	ref = ((const leaf_header*)lb)->skiplist_node_ref;
 	page_unpin(db, leaf_pg);
+	if (s != DD_OK)
+	{
+		return s;
+	}
 
 	if (now_empty)
 	{
-		if (leaf_unlink(db, root_pg, leaf_pg) != CANDLEDB_OK) return CANDLEDB_ERROR;
+		s = leaf_unlink(db, root_pg, leaf_pg);
+		if (s != DD_OK)
+		{
+			return s;
+		}
 	}
-	else if (pos == 0 && node_ref != NODE_REF_NIL)
+	else if (pos == 0 && ref != NODE_REF_NIL)
 	{
-		/* The leaf's first key moved; its index entry has to follow. */
-		uint32_t np;
-		SkipNode* nn = node_load(db, node_ref, &np);
-		if (!nn) return CANDLEDB_ERROR;
-		nn->first_time = new_first_time;
-		nn->first_seq = new_first_seq;
-		page_dirty(db, np);
-		page_unpin(db, np);
+		/* The leaf's first key moved, and its index node follows it. */
+		s = leaf_rekey(db, ref, new_first_time, new_first_seq);
+		if (s != DD_OK)
+		{
+			return s;
+		}
 	}
 
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb) return CANDLEDB_ERROR;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
-	if (root->record_count) root->record_count--;
-	if (root->first_leaf == CANDLEDB_INVALID_PAGE)
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	root = (root_page*)rb;
+	page_dirty(db, root_pg);
+	if (root->record_count > 0)
+	{
+		root->record_count -= 1;
+	}
+	if (root->first_leaf == CDB_INVALID_PAGE)
 	{
 		root->min_time = UINT64_MAX;
 		root->max_time = 0;
 	}
 	else
 	{
-		uint8_t* fb = page_pin(db, root->first_leaf);
-		if (!fb)
+		uint64_t min_time = 0;
+		uint64_t max_time = 0;
+		s = leaf_time_bound(db, root->first_leaf, false, &min_time);
+		if (s == DD_OK)
+		{
+			s = leaf_time_bound(db, root->last_leaf, true, &max_time);
+		}
+		if (s != DD_OK)
 		{
 			page_unpin(db, root_pg);
-			return CANDLEDB_ERROR;
+			return s;
 		}
-		root->min_time = ((LeafHeader*)fb)->min_time;
-		page_unpin(db, root->first_leaf);
-		uint8_t* xb = page_pin(db, root->last_leaf);
-		if (!xb)
-		{
-			page_unpin(db, root_pg);
-			return CANDLEDB_ERROR;
-		}
-		root->max_time = ((LeafHeader*)xb)->max_time;
-		page_unpin(db, root->last_leaf);
+		root->min_time = min_time;
+		root->max_time = max_time;
 	}
-	page_dirty(db, root_pg);
 	page_unpin(db, root_pg);
-	return CANDLEDB_OK;
+	return DD_OK;
 }
 
-/* Smallest key >= (time, seq) for this symbol. */
-static CandleDB_Status find_first_ge(CandleDB* db, uint32_t root_pg, uint64_t time, uint32_t seq, uint64_t* time_out,
-                                     uint32_t* seq_out)
+/* The smallest key not below (time, seq) in the symbol: DD_NOT_FOUND when there is none. */
+static dd_status find_first_ge(cdb_db* db, uint32_t root_pg, uint64_t time, uint32_t seq, uint64_t* time_out,
+                               uint32_t* seq_out)
 {
-	DescentResult d;
-	if (descend(db, root_pg, time, seq, &d) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	uint32_t lp = d.leaf_page;
-	while (lp != CANDLEDB_INVALID_PAGE)
+	descent d;
+	uint32_t lp;
+	uint64_t steps = 0;
+	dd_status s = descend(db, root_pg, time, seq, &d);
+	if (s != DD_OK)
 	{
-		uint8_t* lb = page_pin(db, lp);
-		if (!lb) return CANDLEDB_ERROR;
-		LeafHeader* lh = (LeafHeader*)lb;
-		bool exact;
-		uint32_t pos = leaf_find(lb, time, seq, &exact);
-		if (pos < lh->record_count)
+		return s;
+	}
+	lp = d.leaf_page;
+	while (lp != CDB_INVALID_PAGE)
+	{
+		uint8_t* lb;
+		bool exact = false;
+		uint32_t pos;
+		uint32_t next;
+		if (!chain_step(db, &steps, lp))
+		{
+			return DD_MALFORMED;
+		}
+		lb = page_pin(db, lp);
+		if (lb == NULL)
+		{
+			return pin_failure(db);
+		}
+		pos = leaf_find(lb, time, seq, &exact);
+		if (pos < leaf_count(lb))
 		{
 			leaf_key_at(lb, pos, time_out, seq_out);
 			page_unpin(db, lp);
-			return CANDLEDB_OK;
+			return DD_OK;
 		}
-		uint32_t nx = lh->next_leaf;
+		next = ((const leaf_header*)lb)->next_leaf;
 		page_unpin(db, lp);
-		lp = nx;
+		lp = next;
 	}
-	return CANDLEDB_NOT_FOUND;
+	return DD_NOT_FOUND;
 }
 
-/*============================================================================
- * Public API: open / close
- *============================================================================*/
+/* ---- Cursors ------------------------------------------------------------------------------------------------ */
 
-static CandleDB_Status db_format_fresh(CandleDB* db)
+/* The first record of symbol whose key is not below (time, seq) and whose time is not above time_hi: its leaf and
+   slot, and its key where asked; CDB_INVALID_PAGE when there is none. A page that cannot be read also answers none,
+   having recorded why (db->err_gen moves), so a caller tells the two apart. The caller holds the shared lock. */
+static void cursor_seek(cdb_db* db, uint64_t symbol, uint64_t time, uint32_t seq, uint64_t time_hi, uint32_t* out_leaf,
+                        uint32_t* out_slot, uint64_t* out_key_time, uint32_t* out_key_seq)
 {
-	/* Layout:
-	 *   pages 0,1   meta
-	 *   pages 2..17 symdir (zeroed)
-	 *   bump to 18
-	 */
-	/* Zero symdir pages */
-	uint8_t* zero = (uint8_t*)calloc(1, CANDLEDB_PAGE_SIZE);
-	if (!zero) return CANDLEDB_ERROR;
-	for (uint32_t p = CANDLEDB_SYMDIR_START; p < CANDLEDB_SYMDIR_START + CANDLEDB_SYMDIR_PAGES; p++)
-	{
-		if (page_write_checked(db, p, zero) != CANDLEDB_OK)
-		{
-			free(zero);
-			return CANDLEDB_ERROR;
-		}
-	}
-	free(zero);
-
-	MetaPage* m = &db->meta_buf[0];
-	memset(m, 0, sizeof(*m));
-	m->magic = CANDLEDB_MAGIC;
-	m->txn_id = 1;
-	m->total_pages_allocated = CANDLEDB_RESERVED_PAGES;
-	m->freelist_head = CANDLEDB_INVALID_PAGE;
-	m->symbol_count = 0;
-	m->reader_epoch = 1;
-
-	db->meta_buf[1] = *m;
-	db->meta_buf[1].txn_id = 0; /* B is older */
-	db->active_meta = 0;
-	if (meta_write(db, 0) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (meta_write(db, 1) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	return io_fsync(db);
-}
-
-CandleDB_Status candledb_open(CandleDB** out, const char* path, uint32_t cache_pages_64k, uint32_t flags)
-{
-	if (!out || !path) return CANDLEDB_INVAL;
-	if (cache_pages_64k < 16) cache_pages_64k = 16;
-
-	CandleDB* db = (CandleDB*)calloc(1, sizeof(CandleDB));
-	if (!db) return CANDLEDB_ERROR;
-	CandleDB_Status fail_status = CANDLEDB_ERROR;
-	db->fd = CDB_INVALID_FD;
-	db->io = &candledb_internal_io_os;
-	db->last_error.page = CANDLEDB_INVALID_PAGE;
-	db->readonly = (flags & CANDLEDB_OPEN_READONLY) != 0;
-
-	/* Open file. In read-only mode we do NOT create a missing file. */
-#ifdef _WIN32
-	DWORD access = db->readonly ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
-	DWORD creation = db->readonly ? OPEN_EXISTING : OPEN_ALWAYS;
-	db->fd = path_create_file(path, access, creation);
-	if (db->fd == CDB_INVALID_FD)
-	{
-		free(db);
-		return CANDLEDB_ERROR;
-	}
-	LARGE_INTEGER sz;
-	if (!GetFileSizeEx(db->fd, &sz))
-	{
-		CloseHandle(db->fd);
-		free(db);
-		return CANDLEDB_ERROR;
-	}
-	db->file_size = (uint64_t)sz.QuadPart;
-#else
-	int fl = db->readonly ? O_RDONLY : (O_RDWR | O_CREAT);
-	db->fd = open(path, fl, 0644);
-	if (db->fd < 0)
-	{
-		free(db);
-		return CANDLEDB_ERROR;
-	}
-	struct stat st;
-	if (fstat(db->fd, &st) != 0)
-	{
-		close(db->fd);
-		free(db);
-		return CANDLEDB_ERROR;
-	}
-	db->file_size = (uint64_t)st.st_size;
-#endif
-
-	/* Cache: aligned alloc */
-	db->cache_capacity = cache_pages_64k;
-#ifdef _WIN32
-	db->storage = (uint8_t*)_aligned_malloc((size_t)cache_pages_64k * CANDLEDB_PAGE_SIZE, 4096);
-#else
-	if (posix_memalign((void**)&db->storage, 4096, (size_t)cache_pages_64k * CANDLEDB_PAGE_SIZE) != 0)
-		db->storage = NULL;
-#endif
-	if (!db->storage) goto fail;
-
-	db->slots = (CacheSlot*)calloc(cache_pages_64k, sizeof(CacheSlot));
-	if (!db->slots) goto fail;
-	for (uint32_t i = 0; i < cache_pages_64k; i++)
-	{
-		db->slots[i].page_id = CANDLEDB_INVALID_PAGE;
-		db->slots[i].bytes = db->storage + (size_t)i * CANDLEDB_PAGE_SIZE;
-	}
-
-	/* Hash table sized 2x cache, power of 2 */
-	uint32_t htsize = 1;
-	while (htsize < cache_pages_64k * 2u) htsize <<= 1;
-	db->ht_mask = htsize - 1;
-	db->ht = (uint32_t*)malloc(htsize * sizeof(uint32_t));
-	if (!db->ht) goto fail;
-	for (uint32_t i = 0; i < htsize; i++) db->ht[i] = HT_EMPTY;
-
-	/* Read or initialize meta */
-	if (db->file_size < CANDLEDB_RESERVED_PAGES * (uint64_t)CANDLEDB_PAGE_SIZE)
-	{
-		if (db->readonly) goto fail;
-		/* Format only an empty file, or what an interrupted format leaves:
-		 * format writes zeroed symdir pages and the meta pages last, so
-		 * such a file holds nothing but zero page bodies. A truncated
-		 * database or a file that never was one — even one whose first
-		 * page happens to be zero — keeps every byte it has. */
-		if (db->file_size > 0)
-		{
-			uint8_t* page = (uint8_t*)malloc(CANDLEDB_PAGE_SIZE);
-			if (!page) goto fail;
-			memset(page, 0, CANDLEDB_PAGE_SIZE);
-			const uint32_t zero_crc = crc32_compute(page, CDB_PAGE_BODY);
-			const uint64_t pages = (db->file_size + CANDLEDB_PAGE_SIZE - 1) / CANDLEDB_PAGE_SIZE;
-			CandleDB_Status rs = CANDLEDB_OK;
-			bool blank = true;
-			for (uint64_t p = 0; blank && rs == CANDLEDB_OK && p < pages; p++)
-			{
-				rs = io_read(db, (uint32_t)p, page);
-				for (uint32_t i = 0; rs == CANDLEDB_OK && blank && i < CDB_PAGE_BODY; i++) blank = page[i] == 0;
-				uint32_t stored;
-				memcpy(&stored, page + CDB_PAGE_CRC_OFF, 4);
-				if (rs == CANDLEDB_OK && blank) blank = stored == 0 || stored == zero_crc;
-			}
-			free(page);
-			if (rs != CANDLEDB_OK) goto fail;
-			if (!blank)
-			{
-				fail_status = CANDLEDB_CORRUPT;
-				goto fail;
-			}
-		}
-		if (db_format_fresh(db) != CANDLEDB_OK) goto fail;
-	}
-	else
-	{
-		MetaPage a, b;
-		if (io_read(db, CANDLEDB_META_A_PAGE, &a) != CANDLEDB_OK) goto fail;
-		if (io_read(db, CANDLEDB_META_B_PAGE, &b) != CANDLEDB_OK) goto fail;
-		CandleDB_Status va = meta_validate(&a);
-		CandleDB_Status vb = meta_validate(&b);
-		if (va != CANDLEDB_OK && vb != CANDLEDB_OK)
-		{
-			fail_status = CANDLEDB_CORRUPT;
-			goto fail;
-		}
-		if (va != CANDLEDB_OK)
-		{
-			db->meta_buf[1] = b;
-			db->active_meta = 1;
-		}
-		else if (vb != CANDLEDB_OK)
-		{
-			db->meta_buf[0] = a;
-			db->active_meta = 0;
-		}
-		else if (a.txn_id >= b.txn_id)
-		{
-			db->meta_buf[0] = a;
-			db->meta_buf[1] = b;
-			db->active_meta = 0;
-		}
-		else
-		{
-			db->meta_buf[0] = a;
-			db->meta_buf[1] = b;
-			db->active_meta = 1;
-		}
-	}
-
-	*out = db;
-	CDB_AUDIT(db);
-	return CANDLEDB_OK;
-
-fail:
-	candledb_close(db);
-	return fail_status;
-}
-
-CandleDB_Status candledb_open_ex(CandleDB** out, const char* path, const CandleDB_Options* opts)
-{
-	if (!out || !path || !opts) return CANDLEDB_INVAL;
-	if (opts->struct_size < sizeof(uint32_t) * 3) return CANDLEDB_INVAL;
-	return candledb_open(out, path, opts->cache_pages_64k, opts->flags);
-}
-
-uint32_t candledb_version(void)
-{
-	return 0 * 10000 + 7 * 100 + 0;
-}
-uint32_t candledb_format_version(void)
-{
-	return (uint32_t)(CANDLEDB_MAGIC & 0xFFu);
-}
-
-void candledb_close(CandleDB* db)
-{
-	if (!db) return;
-	if (db->in_txn) txn_rollback(db);
-	if (db->fd != CDB_INVALID_FD)
-	{
-#ifdef _WIN32
-		CloseHandle(db->fd);
-#else
-		close(db->fd);
-#endif
-	}
-	free(db->ht);
-	free(db->slots);
-	if (db->storage)
-	{
-#ifdef _WIN32
-		_aligned_free(db->storage);
-#else
-		free(db->storage);
-#endif
-	}
-	free(db->txn_allocated);
-	if (db->scratch_page)
-	{
-#ifdef _WIN32
-		_aligned_free(db->scratch_page);
-#else
-		free(db->scratch_page);
-#endif
-	}
-	free(db);
-}
-
-/*============================================================================
- * Public API: point lookup
- *============================================================================*/
-
-/* dir: 0 = exact key, -1 = greatest key <= target, +1 = smallest key >= target */
-static CandleDB_Status lookup_key(CandleDB* db, uint64_t symbol, uint64_t time, uint32_t seq, int dir,
-                                  uint64_t* time_out, uint32_t* seq_out, void** value_out, size_t* len_out)
-{
-	if (!db || !value_out || !len_out) return CANDLEDB_INVAL;
-	*value_out = NULL;
-	*len_out = 0;
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint32_t root_pg;
-	CandleDB_Status st = symdir_lookup(db, symbol, &root_pg, false);
-	if (st != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return st;
-	}
-
-	DescentResult d;
-	if (descend(db, root_pg, time, seq, &d) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-	uint32_t leaf_pg = d.leaf_page;
-	if (leaf_pg == CANDLEDB_INVALID_PAGE)
-	{
-		file_unlock(db);
-		return CANDLEDB_NOT_FOUND;
-	}
-
-	/* Neighbouring leaves lie entirely on one side of the target, so the
-	 * same search on them lands on slot 0 / the last slot as required. */
-	st = CANDLEDB_NOT_FOUND;
-	while (leaf_pg != CANDLEDB_INVALID_PAGE)
-	{
-		uint8_t* lb = page_pin(db, leaf_pg);
-		if (!lb)
-		{
-			file_unlock(db);
-			return CANDLEDB_ERROR;
-		}
-		LeafHeader* lh = (LeafHeader*)lb;
-		bool exact;
-		uint32_t pos = leaf_find(lb, time, seq, &exact);
-
-		uint32_t hit = UINT32_MAX;
-		if (dir == 0)
-		{
-			if (exact) hit = pos;
-		}
-		else if (dir > 0)
-		{
-			if (pos < lh->record_count) hit = pos;
-		}
-		else
-		{
-			if (exact) hit = pos;
-			else if (pos > 0) hit = pos - 1;
-		}
-
-		if (hit != UINT32_MAX)
-		{
-			uint32_t vl;
-			const uint8_t* val = leaf_val_at(lb, hit, &vl);
-			void* buf = malloc(vl ? vl : 1);
-			if (!buf)
-			{
-				page_unpin(db, leaf_pg);
-				file_unlock(db);
-				return CANDLEDB_ERROR;
-			}
-			memcpy(buf, val, vl);
-			leaf_key_at(lb, hit, time_out ? time_out : &time, seq_out ? seq_out : &seq);
-			*value_out = buf;
-			*len_out = vl;
-			st = CANDLEDB_OK;
-			page_unpin(db, leaf_pg);
-			break;
-		}
-
-		uint32_t nxt = (dir > 0) ? lh->next_leaf : lh->prev_leaf;
-		page_unpin(db, leaf_pg);
-		if (dir == 0) break;
-		leaf_pg = nxt;
-	}
-
-	file_unlock(db);
-	return st;
-}
-
-CandleDB_Status candledb_get(CandleDB* db, uint64_t symbol, uint64_t time, void** value_out, size_t* len_out)
-{
-	return lookup_key(db, symbol, time, 0, 0, NULL, NULL, value_out, len_out);
-}
-
-CandleDB_Status candledb_get_seq(CandleDB* db, uint64_t symbol, uint64_t time, uint32_t seq, void** value_out,
-                                 size_t* len_out)
-{
-	return lookup_key(db, symbol, time, seq, 0, NULL, NULL, value_out, len_out);
-}
-
-CandleDB_Status candledb_get_le(CandleDB* db, uint64_t symbol, uint64_t time, uint64_t* time_out, uint32_t* seq_out,
-                                void** value_out, size_t* len_out)
-{
-	return lookup_key(db, symbol, time, UINT32_MAX, -1, time_out, seq_out, value_out, len_out);
-}
-
-CandleDB_Status candledb_get_ge(CandleDB* db, uint64_t symbol, uint64_t time, uint64_t* time_out, uint32_t* seq_out,
-                                void** value_out, size_t* len_out)
-{
-	return lookup_key(db, symbol, time, 0, +1, time_out, seq_out, value_out, len_out);
-}
-
-static void cursor_seek(CandleDB* db, uint64_t symbol, uint64_t time, uint32_t seq, uint64_t time_hi,
-                        uint32_t* out_leaf, uint32_t* out_slot, uint64_t* out_key_time, uint32_t* out_key_seq);
-
-void candledb_free(void* ptr)
-{
-	free(ptr);
-}
-
-/*============================================================================
- * Public API: fixed-width symbols
- *============================================================================*/
-
-CandleDB_Status candledb_symbol_define(CandleDB* db, uint64_t symbol, uint32_t record_size)
-{
-	if (!db) return CANDLEDB_INVAL;
-	if (db->readonly) return CANDLEDB_ERROR;
-	if (record_size == 0 || record_size > LEAF_FIXED_MAX_REC) return CANDLEDB_INVAL;
-	if (LEAF_FIXED_CAP(record_size) < 4) return CANDLEDB_INVAL;
-
-	if (file_lock(db, true) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-	if (txn_begin(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	CandleDB_Status st = CANDLEDB_OK;
-	uint32_t root_pg;
-	if (symdir_lookup(db, symbol, &root_pg, true) != CANDLEDB_OK)
-	{
-		st = CANDLEDB_FULL;
-		goto fail;
-	}
-	{
-		uint8_t* rb = page_pin(db, root_pg);
-		if (!rb)
-		{
-			st = CANDLEDB_ERROR;
-			goto fail;
-		}
-		SymbolRootPage* root = (SymbolRootPage*)rb;
-		if (root->record_size == record_size)
-		{
-			page_unpin(db, root_pg); /* idempotent */
-		}
-		else if (root->record_size != 0 || root->record_count > 0 || root->first_leaf != CANDLEDB_INVALID_PAGE)
-		{
-			/* Declared once. Silently switching would let two components
-			 * disagree about the record size without anyone noticing. */
-			page_unpin(db, root_pg);
-			st = CANDLEDB_INVAL;
-			goto fail;
-		}
-		else
-		{
-			root->record_size = record_size;
-			page_dirty(db, root_pg);
-			page_unpin(db, root_pg);
-		}
-	}
-
-	{
-		CandleDB_Status cs = txn_commit(db);
-		file_unlock(db);
-		CDB_AUDIT(db);
-		return cs;
-	}
-
-fail:
-{
-	bool oom = db->cache_oom;
-	txn_rollback(db);
-	file_unlock(db);
-	CDB_AUDIT(db);
-	return oom ? CANDLEDB_FULL : st;
-}
-}
-
-CandleDB_Status candledb_read_range(CandleDB* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi, void* dst,
-                                    size_t dst_records, size_t* count_out)
-{
-	if (!db || !count_out || time_hi < time_lo) return CANDLEDB_INVAL;
-	if (dst_records && !dst) return CANDLEDB_INVAL;
-	*count_out = 0;
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint32_t root_pg;
-	CandleDB_Status st = symdir_lookup(db, symbol, &root_pg, false);
-	if (st != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return st;
-	}
-
-	uint32_t R;
-	{
-		uint8_t* rb = page_pin(db, root_pg);
-		if (!rb)
-		{
-			file_unlock(db);
-			return CANDLEDB_ERROR;
-		}
-		R = ((SymbolRootPage*)rb)->record_size;
-		page_unpin(db, root_pg);
-	}
-	if (R == 0)
-	{
-		file_unlock(db);
-		return CANDLEDB_INVAL;
-	} /* variable-width */
-
-	uint32_t leaf, slot;
-	uint64_t gen = db->err_gen;
-	cursor_seek(db, symbol, time_lo, 0, time_hi, &leaf, &slot, NULL, NULL);
-	if (db->err_gen != gen)
-	{
-		/* Positioning stops at an unreadable page; that is not "no data". */
-		file_unlock(db);
-		return db->last_error.status != CANDLEDB_OK ? db->last_error.status : CANDLEDB_ERROR;
-	}
-
-	uint8_t* out = (uint8_t*)dst;
-	size_t copied = 0;
-	bool counting = (dst == NULL);
-	bool truncated = false;
-
-	while (leaf != CANDLEDB_INVALID_PAGE)
-	{
-		uint8_t* lb = page_pin(db, leaf);
-		if (!lb)
-		{
-			file_unlock(db);
-			return CANDLEDB_ERROR;
-		}
-		LeafHeader* lh = (LeafHeader*)lb;
-
-		/* Include every seq at time_hi, up to and including UINT32_MAX. */
-		bool exact;
-		uint32_t end = leaf_find(lb, time_hi, UINT32_MAX, &exact);
-		if (exact) end++;
-		bool last = (end < lh->record_count);
-
-		uint32_t avail = (end > slot) ? end - slot : 0;
-		if (avail)
-		{
-			if (counting)
-			{
-				copied += avail;
-			}
-			else
-			{
-				size_t room = (dst_records > copied) ? dst_records - copied : 0;
-				size_t take = avail;
-				if (take > room)
-				{
-					take = room;
-					truncated = true;
-				}
-				if (take) memcpy(out + copied * R, leaf_fvals(lb) + (size_t)slot * R, take * R);
-				copied += take;
-			}
-		}
-
-		uint32_t nx = lh->next_leaf;
-		page_unpin(db, leaf);
-		if (last || truncated) break;
-		leaf = nx;
-		slot = 0;
-	}
-
-	file_unlock(db);
-	*count_out = copied;
-	return truncated ? CANDLEDB_FULL : CANDLEDB_OK;
-}
-
-/*============================================================================
- * Public API: batch
- *============================================================================*/
-
-enum
-{
-	BATCH_OP_PUT = 0,
-	BATCH_OP_UPSERT = 1,
-	BATCH_OP_DEL = 2
-};
-
-typedef struct BatchEntry
-{
-	uint64_t symbol;
-	uint64_t time;
-	uint32_t seq;
-	uint32_t offset; /* offset into batch->blob */
-	uint32_t length;
-	uint32_t idx; /* submission order; keeps the sort deterministic */
-	uint8_t op;
-} BatchEntry;
-
-typedef struct BatchMeta
-{
-	char* key;
-	uint8_t* value;
-	size_t len;
-} BatchMeta;
-
-struct CandleDB_Batch
-{
-	BatchEntry* entries;
-	size_t count;
-	size_t cap;
-	uint8_t* blob;
-	size_t blob_size;
-	size_t blob_cap;
-	BatchMeta* meta;
-	size_t meta_count;
-	size_t meta_cap;
-};
-
-CandleDB_Batch* candledb_batch_create(void)
-{
-	CandleDB_Batch* b = (CandleDB_Batch*)calloc(1, sizeof(CandleDB_Batch));
-	return b;
-}
-
-static void batch_free_meta(CandleDB_Batch* b)
-{
-	for (size_t i = 0; i < b->meta_count; i++)
-	{
-		free(b->meta[i].key);
-		free(b->meta[i].value);
-	}
-	b->meta_count = 0;
-}
-
-void candledb_batch_destroy(CandleDB_Batch* b)
-{
-	if (!b) return;
-	batch_free_meta(b);
-	free(b->meta);
-	free(b->entries);
-	free(b->blob);
-	free(b);
-}
-
-void candledb_batch_clear(CandleDB_Batch* b)
-{
-	if (!b) return;
-	batch_free_meta(b);
-	b->count = 0;
-	b->blob_size = 0;
-}
-
-size_t candledb_batch_count(const CandleDB_Batch* b)
-{
-	return b ? b->count : 0;
-}
-
-static CandleDB_Status batch_append(CandleDB_Batch* b, uint8_t op, uint64_t symbol, uint64_t time, uint32_t seq,
-                                    const void* value, size_t len)
-{
-	if (!b || (!value && len > 0)) return CANDLEDB_INVAL;
-	if (len > 65000) return CANDLEDB_INVAL; /* must fit in a leaf */
-
-	if (b->count == b->cap)
-	{
-		size_t nc = b->cap ? b->cap * 2 : 64;
-		BatchEntry* ne = (BatchEntry*)realloc(b->entries, nc * sizeof(BatchEntry));
-		if (!ne) return CANDLEDB_ERROR;
-		b->entries = ne;
-		b->cap = nc;
-	}
-	if (b->blob_size + len > b->blob_cap)
-	{
-		size_t nc = b->blob_cap ? b->blob_cap * 2 : 4096;
-		while (nc < b->blob_size + len) nc *= 2;
-		uint8_t* nb = (uint8_t*)realloc(b->blob, nc);
-		if (!nb) return CANDLEDB_ERROR;
-		b->blob = nb;
-		b->blob_cap = nc;
-	}
-	BatchEntry* e = &b->entries[b->count];
-	e->symbol = symbol;
-	e->time = time;
-	e->seq = seq;
-	e->offset = (uint32_t)b->blob_size;
-	e->length = (uint32_t)len;
-	e->idx = (uint32_t)b->count;
-	e->op = op;
-	b->count++;
-	if (len) memcpy(b->blob + b->blob_size, value, len);
-	b->blob_size += len;
-	return CANDLEDB_OK;
-}
-
-CandleDB_Status candledb_batch_put(CandleDB_Batch* b, uint64_t symbol, uint64_t time, const void* value, size_t len)
-{
-	return batch_append(b, BATCH_OP_PUT, symbol, time, 0, value, len);
-}
-
-CandleDB_Status candledb_batch_put_seq(CandleDB_Batch* b, uint64_t symbol, uint64_t time, uint32_t seq,
-                                       const void* value, size_t len)
-{
-	return batch_append(b, BATCH_OP_PUT, symbol, time, seq, value, len);
-}
-
-CandleDB_Status candledb_batch_put_ex(CandleDB_Batch* b, uint64_t symbol, uint64_t time, uint32_t seq,
-                                      const void* value, size_t len, uint32_t flags)
-{
-	uint8_t op = (flags & CANDLEDB_PUT_OVERWRITE) ? BATCH_OP_UPSERT : BATCH_OP_PUT;
-	return batch_append(b, op, symbol, time, seq, value, len);
-}
-
-CandleDB_Status candledb_batch_del(CandleDB_Batch* b, uint64_t symbol, uint64_t time, uint32_t seq)
-{
-	return batch_append(b, BATCH_OP_DEL, symbol, time, seq, NULL, 0);
-}
-
-CandleDB_Status candledb_batch_put_meta(CandleDB_Batch* b, const char* key, const void* value, size_t len)
-{
-	if (!b || !key || (!value && len > 0)) return CANDLEDB_INVAL;
-	size_t klen = strlen(key);
-	if (klen == 0 || klen > 255) return CANDLEDB_INVAL;
-	if (len > CANDLEDB_META_CAPACITY) return CANDLEDB_INVAL;
-
-	if (b->meta_count == b->meta_cap)
-	{
-		size_t nc = b->meta_cap ? b->meta_cap * 2 : 8;
-		BatchMeta* nm = (BatchMeta*)realloc(b->meta, nc * sizeof(BatchMeta));
-		if (!nm) return CANDLEDB_ERROR;
-		b->meta = nm;
-		b->meta_cap = nc;
-	}
-	char* kc = (char*)malloc(klen + 1);
-	uint8_t* vc = len ? (uint8_t*)malloc(len) : NULL;
-	if (!kc || (len && !vc))
-	{
-		free(kc);
-		free(vc);
-		return CANDLEDB_ERROR;
-	}
-	memcpy(kc, key, klen + 1);
-	if (len) memcpy(vc, value, len);
-
-	b->meta[b->meta_count].key = kc;
-	b->meta[b->meta_count].value = vc;
-	b->meta[b->meta_count].len = len;
-	b->meta_count++;
-	return CANDLEDB_OK;
-}
-
-/*----------------------------------------------------------------------------
- * User metadata lives inline in the meta page, so it commits and rolls back
- * with the transaction that wrote it. Encoding is a flat sequence of
- * [u16 klen][u16 vlen][key][value].
- *--------------------------------------------------------------------------*/
-
-static uint32_t meta_kv_locate(const MetaPage* m, const char* key, uint32_t* out_entry_len)
-{
-	size_t klen = strlen(key);
-	uint32_t o = 0;
-	while (o + 4 <= m->user_meta_len)
-	{
-		uint16_t kl, vl;
-		memcpy(&kl, m->user_meta + o, 2);
-		memcpy(&vl, m->user_meta + o + 2, 2);
-		uint32_t entry = 4u + kl + vl;
-		if (o + entry > m->user_meta_len) break;
-		if (kl == klen && memcmp(m->user_meta + o + 4, key, klen) == 0)
-		{
-			*out_entry_len = entry;
-			return o;
-		}
-		o += entry;
-	}
-	return UINT32_MAX;
-}
-
-static CandleDB_Status meta_kv_set(MetaPage* m, const char* key, const void* val, size_t vlen)
-{
-	uint32_t entry_len = 0;
-	uint32_t at = meta_kv_locate(m, key, &entry_len);
-	if (at != UINT32_MAX)
-	{
-		memmove(m->user_meta + at, m->user_meta + at + entry_len, m->user_meta_len - at - entry_len);
-		m->user_meta_len -= entry_len;
-	}
-	if (vlen == 0) return CANDLEDB_OK; /* erase */
-
-	size_t klen = strlen(key);
-	uint32_t need = (uint32_t)(4 + klen + vlen);
-	if (m->user_meta_len + need > CANDLEDB_META_CAPACITY) return CANDLEDB_FULL;
-
-	uint8_t* p = m->user_meta + m->user_meta_len;
-	uint16_t kl = (uint16_t)klen, vl = (uint16_t)vlen;
-	memcpy(p, &kl, 2);
-	memcpy(p + 2, &vl, 2);
-	memcpy(p + 4, key, klen); /* NOLINT(bugprone-not-null-terminated-result): stored with its length, no terminator */
-	memcpy(p + 4 + klen, val, vlen);
-	m->user_meta_len += need;
-	return CANDLEDB_OK;
-}
-
-CandleDB_Status candledb_get_meta(CandleDB* db, const char* key, void** value_out, size_t* len_out)
-{
-	if (!db || !key || !value_out || !len_out) return CANDLEDB_INVAL;
-	*value_out = NULL;
-	*len_out = 0;
-	if (strlen(key) == 0) return CANDLEDB_INVAL;
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	const MetaPage* m = &db->meta_buf[db->active_meta];
-	uint32_t entry_len = 0;
-	uint32_t at = meta_kv_locate(m, key, &entry_len);
-	if (at == UINT32_MAX)
-	{
-		file_unlock(db);
-		return CANDLEDB_NOT_FOUND;
-	}
-
-	uint16_t kl, vl;
-	memcpy(&kl, m->user_meta + at, 2);
-	memcpy(&vl, m->user_meta + at + 2, 2);
-	uint8_t* buf = (uint8_t*)malloc((size_t)vl + 1);
-	if (!buf)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-	memcpy(buf, m->user_meta + at + 4 + kl, vl);
-	buf[vl] = 0;
-	*value_out = buf;
-	*len_out = vl;
-	file_unlock(db);
-	return CANDLEDB_OK;
-}
-
-static int batch_cmp(const void* a, const void* b)
-{
-	const BatchEntry* x = (const BatchEntry*)a;
-	const BatchEntry* y = (const BatchEntry*)b;
-	if (x->symbol != y->symbol) return x->symbol < y->symbol ? -1 : 1;
-	int k = key_cmp(x->time, x->seq, y->time, y->seq);
-	if (k) return k;
-	return x->idx < y->idx ? -1 : (x->idx > y->idx ? 1 : 0);
-}
-
-CandleDB_Status candledb_write(CandleDB* db, CandleDB_Batch* b)
-{
-	return candledb_write_ex(db, b, 0);
-}
-
-CandleDB_Status candledb_sync(CandleDB* db)
-{
-	if (!db) return CANDLEDB_INVAL;
-	return io_fsync(db);
-}
-
-CandleDB_Status candledb_write_ex(CandleDB* db, CandleDB_Batch* b, uint32_t flags)
-{
-	if (!db || !b) return CANDLEDB_INVAL;
-	if (db->readonly) return CANDLEDB_ERROR;
-	if (b->count == 0 && b->meta_count == 0) return CANDLEDB_OK;
-
-	bool sync = (flags & CANDLEDB_WRITE_NOSYNC) == 0;
-	CandleDB_Status fail_st = CANDLEDB_ERROR;
-
-	if (file_lock(db, true) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	if (txn_begin(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	/* Sort by (symbol, time, seq) to amortize symdir lookups; `idx` breaks
-	 * ties so entries touching one key apply in submission order. */
-	if (b->count) qsort(b->entries, b->count, sizeof(BatchEntry), batch_cmp);
-
-	/* Because entries are grouped by symbol, symdir_lookup happens once
-	 * per distinct symbol. Use a sentinel != first symbol to force the
-	 * very first lookup. */
-	uint64_t cur_sym = b->count ? b->entries[0].symbol + 1 : 0;
-	uint32_t root_pg = CANDLEDB_INVALID_PAGE;
-
-	for (size_t i = 0; i < b->count; i++)
-	{
-		BatchEntry* e = &b->entries[i];
-		if (e->symbol != cur_sym)
-		{
-			CandleDB_Status ls = symdir_lookup(db, e->symbol, &root_pg, false);
-			if (ls == CANDLEDB_NOT_FOUND) root_pg = CANDLEDB_INVALID_PAGE;
-			else if (ls != CANDLEDB_OK)
-			{
-				fail_st = ls;
-				goto rollback;
-			}
-			cur_sym = e->symbol;
-		}
-		if (root_pg == CANDLEDB_INVALID_PAGE)
-		{
-			if (e->op == BATCH_OP_DEL) continue; /* nothing to remove */
-			CandleDB_Status ls = symdir_lookup(db, e->symbol, &root_pg, true);
-			if (ls != CANDLEDB_OK)
-			{
-				fail_st = ls;
-				goto rollback;
-			}
-		}
-
-		CandleDB_Status st;
-		if (e->op == BATCH_OP_DEL)
-		{
-			st = symbol_delete(db, root_pg, e->time, e->seq);
-			if (st == CANDLEDB_NOT_FOUND) st = CANDLEDB_OK; /* idempotent */
-		}
-		else
-		{
-			bool replaced;
-			st = symbol_insert(db, root_pg, e->time, e->seq, b->blob + e->offset, e->length, e->op == BATCH_OP_UPSERT,
-			                   &replaced);
-		}
-		if (st != CANDLEDB_OK)
-		{
-			fail_st = st;
-			goto rollback;
-		}
-	}
-
-	for (size_t i = 0; i < b->meta_count; i++)
-	{
-		CandleDB_Status ms = meta_kv_set(&db->meta_buf[db->active_meta], b->meta[i].key, b->meta[i].value,
-		                                 b->meta[i].len);
-		if (ms != CANDLEDB_OK)
-		{
-			fail_st = ms;
-			goto rollback;
-		}
-	}
-
-	{
-		CandleDB_Status cs = txn_commit_ex(db, sync);
-		file_unlock(db);
-		CDB_AUDIT(db);
-		return cs;
-	}
-
-rollback:
-{
-	bool oom = db->cache_oom;
-	txn_rollback(db);
-	file_unlock(db);
-	CDB_AUDIT(db);
-	return oom ? CANDLEDB_FULL : fail_st;
-}
-}
-
-/*============================================================================
- * Public API: scan iterator
- *
- * Records are copied out of the leaves a chunk at a time. In non-blocking
- * mode the shared lock is dropped between chunks, so a writer waits for
- * one chunk rather than the whole iteration; the cursor then re-descends
- * from the last key it emitted whenever the txn id has moved on.
- *============================================================================*/
-
-#define CDB_ITER_CHUNK_RECS 1024u
-#define CDB_ITER_CHUNK_BYTES (256u * 1024u)
-#define CDB_ITER_REC_HDR 24u /* u64 symbol, u64 time, u32 seq, u32 len */
-
-/* One per symbol in a merged scan. */
-typedef struct IterSub
-{
-	uint64_t symbol;
-	uint32_t leaf; /* INVALID = finished */
-	uint32_t slot;
-	uint64_t key_time; /* key of the record at (leaf, slot) */
-	uint32_t key_seq;
-} IterSub;
-
-struct CandleDB_Iter
-{
-	CandleDB* db;
-	uint64_t symbol;
-	uint64_t time_lo;
-	uint64_t time_hi;
-	uint32_t cur_leaf; /* INVALID = walk finished (single mode) */
-	uint32_t cur_slot;
-	uint8_t* buf; /* chunk of packed records */
-	size_t buf_cap;
-	size_t buf_len;
-	size_t buf_pos;
-	bool locked; /* shared lock held for the whole lifetime */
-	bool nonblocking;
-	bool reverse;
-	bool multi;
-	bool exhausted;
-	bool started; /* last_* are meaningful */
-	uint64_t last_time;
-	uint32_t last_seq;
-	uint64_t last_symbol;
-	uint64_t seen_txn;
-	CandleDB_Status status; /* why the walk ended early; OK otherwise */
-
-	IterSub* subs;  /* multi mode */
-	uint32_t* heap; /* indices into subs, min-heap on key */
-	uint32_t sub_count;
-	uint32_t heap_len;
-};
-
-/* The positioning and fill helpers stop at a page they cannot read, so a
- * failure would otherwise look like the end of the range: a short scan of
- * a damaged file reported as complete. Remember it for
- * candledb_iter_status. `gen` is db->err_gen before the step. */
-static void iter_fail(CandleDB_Iter* it, CandleDB_Status st)
-{
-	if (it->status == CANDLEDB_OK) it->status = st;
-	it->exhausted = true;
-}
-
-static void iter_note(CandleDB_Iter* it, uint64_t gen)
-{
-	CandleDB* db = it->db;
-	if (db->err_gen == gen) return;
-	iter_fail(it, db->last_error.status != CANDLEDB_OK ? db->last_error.status : CANDLEDB_ERROR);
-}
-
-/* Find the first record of `symbol` with key >= (time, seq) that is still
- * at or below `time_hi`. Caller holds the shared lock. */
-static void cursor_seek(CandleDB* db, uint64_t symbol, uint64_t time, uint32_t seq, uint64_t time_hi,
-                        uint32_t* out_leaf, uint32_t* out_slot, uint64_t* out_key_time, uint32_t* out_key_seq)
-{
-	*out_leaf = CANDLEDB_INVALID_PAGE;
+	uint32_t root_pg = 0;
+	uint32_t lp;
+	uint64_t steps = 0;
+	descent d;
+	*out_leaf = CDB_INVALID_PAGE;
 	*out_slot = 0;
-
-	uint32_t root_pg;
-	if (symdir_lookup(db, symbol, &root_pg, false) != CANDLEDB_OK) return;
-
-	DescentResult d;
-	if (descend(db, root_pg, time, seq, &d) != CANDLEDB_OK) return;
-	uint32_t lp = d.leaf_page;
-	if (lp == CANDLEDB_INVALID_PAGE)
+	if (symdir_lookup(db, symbol, &root_pg, false) != DD_OK)
 	{
-		uint8_t* rb = page_pin(db, root_pg);
-		if (!rb) return;
-		lp = ((SymbolRootPage*)rb)->first_leaf;
-		page_unpin(db, root_pg);
+		return;
 	}
-
-	/* Every key on a later leaf is greater than the target, so re-running
-	 * the same search there lands on slot 0. */
-	while (lp != CANDLEDB_INVALID_PAGE)
+	if (descend(db, root_pg, time, seq, &d) != DD_OK)
+	{
+		return;
+	}
+	lp = d.leaf_page;
+	/* Every key on a later leaf is above the target, so the same search there lands on its first slot. */
+	while (lp != CDB_INVALID_PAGE && chain_step(db, &steps, lp))
 	{
 		uint8_t* lb = page_pin(db, lp);
-		if (!lb) return;
-		LeafHeader* lh = (LeafHeader*)lb;
-		bool exact;
-		uint32_t pos = leaf_find(lb, time, seq, &exact);
-		if (pos < lh->record_count)
+		bool exact = false;
+		uint32_t pos;
+		uint32_t next;
+		if (lb == NULL)
+		{
+			return;
+		}
+		pos = leaf_find(lb, time, seq, &exact);
+		if (pos < leaf_count(lb))
 		{
 			uint64_t kt;
 			uint32_t ks;
@@ -3603,48 +2904,58 @@ static void cursor_seek(CandleDB* db, uint64_t symbol, uint64_t time, uint32_t s
 			{
 				*out_leaf = lp;
 				*out_slot = pos;
-				if (out_key_time) *out_key_time = kt;
-				if (out_key_seq) *out_key_seq = ks;
+				if (out_key_time != NULL)
+				{
+					*out_key_time = kt;
+				}
+				if (out_key_seq != NULL)
+				{
+					*out_key_seq = ks;
+				}
 			}
 			page_unpin(db, lp);
 			return;
 		}
-		uint32_t nx = lh->next_leaf;
+		next = ((const leaf_header*)lb)->next_leaf;
 		page_unpin(db, lp);
-		lp = nx;
+		lp = next;
 	}
 }
 
-static void iter_position(CandleDB_Iter* it, uint64_t time, uint32_t seq)
-{
-	cursor_seek(it->db, it->symbol, time, seq, it->time_hi, &it->cur_leaf, &it->cur_slot, NULL, NULL);
-}
-
-/* Greatest key <= (time, seq) that is still at or above time_lo. */
-static void cursor_seek_rev(CandleDB* db, uint64_t symbol, uint64_t time, uint32_t seq, uint64_t time_lo,
+/* The last record whose key is not above (time, seq) and whose time is not below time_lo; as cursor_seek. */
+static void cursor_seek_rev(cdb_db* db, uint64_t symbol, uint64_t time, uint32_t seq, uint64_t time_lo,
                             uint32_t* out_leaf, uint32_t* out_slot)
 {
-	*out_leaf = CANDLEDB_INVALID_PAGE;
+	uint32_t root_pg = 0;
+	uint32_t lp;
+	uint64_t steps = 0;
+	descent d;
+	*out_leaf = CDB_INVALID_PAGE;
 	*out_slot = 0;
-
-	uint32_t root_pg;
-	if (symdir_lookup(db, symbol, &root_pg, false) != CANDLEDB_OK) return;
-
-	DescentResult d;
-	if (descend(db, root_pg, time, seq, &d) != CANDLEDB_OK) return;
-	uint32_t lp = d.leaf_page;
-
-	/* Every key on an earlier leaf is below the target, so re-running the
-	 * same search there lands past its last record. */
-	while (lp != CANDLEDB_INVALID_PAGE)
+	if (symdir_lookup(db, symbol, &root_pg, false) != DD_OK)
+	{
+		return;
+	}
+	if (descend(db, root_pg, time, seq, &d) != DD_OK)
+	{
+		return;
+	}
+	lp = d.leaf_page;
+	/* Every key on an earlier leaf is below the target, so the same search there lands past its last record. */
+	while (lp != CDB_INVALID_PAGE && chain_step(db, &steps, lp))
 	{
 		uint8_t* lb = page_pin(db, lp);
-		if (!lb) return;
-		LeafHeader* lh = (LeafHeader*)lb;
-		bool exact;
-		uint32_t pos = leaf_find(lb, time, seq, &exact);
-		uint32_t hit = exact ? pos : (pos > 0 ? pos - 1 : UINT32_MAX);
-		if (hit != UINT32_MAX && hit < lh->record_count)
+		bool exact = false;
+		uint32_t pos;
+		uint32_t hit;
+		uint32_t prev;
+		if (lb == NULL)
+		{
+			return;
+		}
+		pos = leaf_find(lb, time, seq, &exact);
+		hit = exact ? pos : (pos > 0 ? pos - 1 : UINT32_MAX);
+		if (hit != UINT32_MAX && hit < leaf_count(lb))
 		{
 			uint64_t kt;
 			uint32_t ks;
@@ -3657,316 +2968,1848 @@ static void cursor_seek_rev(CandleDB* db, uint64_t symbol, uint64_t time, uint32
 			page_unpin(db, lp);
 			return;
 		}
-		uint32_t pv = lh->prev_leaf;
+		prev = ((const leaf_header*)lb)->prev_leaf;
 		page_unpin(db, lp);
-		lp = pv;
+		lp = prev;
 	}
 }
 
-static void iter_position_rev(CandleDB_Iter* it, uint64_t time, uint32_t seq)
+/* ---- Opening and closing ------------------------------------------------------------------------------------ */
+
+static dd_status fail_text(dd_error* error, dd_status status, const char* text)
 {
-	cursor_seek_rev(it->db, it->symbol, time, seq, it->time_lo, &it->cur_leaf, &it->cur_slot);
+	return dd_fail(error, status, dd_string_cstr(text));
 }
 
-/* Append one record to the chunk. Returns false only on allocation failure. */
-static bool chunk_append(CandleDB_Iter* it, uint64_t symbol, const uint8_t* leaf, uint32_t idx)
+/* Where a store's parts lie in its block. */
+typedef struct db_plan
 {
-	uint64_t t;
-	uint32_t s, vl;
-	leaf_key_at(leaf, idx, &t, &s);
-	const uint8_t* val = leaf_val_at(leaf, idx, &vl);
+	size_t slots_off;
+	size_t ht_off;
+	size_t keys_off;
+	size_t storage_off; /* the cache's pages, then the scratch page */
+	size_t size;
+	uint32_t pages;
+	uint32_t ht_size;
+} db_plan;
 
-	size_t need = CDB_ITER_REC_HDR + vl;
-	if (it->buf_len + need > it->buf_cap)
+static uint32_t config_pages(const cdb_config* config)
+{
+	return config->cache_pages < CDB_MIN_CACHE_PAGES ? (uint32_t)CDB_MIN_CACHE_PAGES : config->cache_pages;
+}
+
+static bool plan_part(size_t* at, size_t count, size_t size)
+{
+	size_t bytes;
+	return dd_mul_size(count, size, &bytes) && dd_add_size(*at, bytes, at) && dd_align_size(*at, 8, at);
+}
+
+static bool db_layout(uint32_t pages, db_plan* out)
+{
+	size_t at;
+	uint64_t ht = 1;
+	if (pages > (UINT32_C(1) << 30))
 	{
-		size_t nc = it->buf_cap ? it->buf_cap * 2 : 65536;
-		while (nc < it->buf_len + need) nc *= 2;
-		uint8_t* nb = (uint8_t*)realloc(it->buf, nc);
-		if (!nb)
-		{
-			set_err(it->db, CANDLEDB_ERROR, 0, CANDLEDB_INVALID_PAGE, "iterator buffer allocation failed");
-			return false;
-		}
-		it->buf = nb;
-		it->buf_cap = nc;
+		return false;
 	}
-	uint8_t* p = it->buf + it->buf_len;
-	memcpy(p, &symbol, 8);
-	memcpy(p + 8, &t, 8);
-	memcpy(p + 16, &s, 4);
-	memcpy(p + 20, &vl, 4);
-	memcpy(p + 24, val, vl);
-	it->buf_len += need;
+	while (ht < (uint64_t)pages * 2)
+	{
+		ht <<= 1;
+	}
+	out->pages = pages;
+	out->ht_size = (uint32_t)ht;
+	if (!dd_align_size(sizeof(cdb_db), 8, &at))
+	{
+		return false;
+	}
+	out->slots_off = at;
+	if (!plan_part(&at, pages, sizeof(cache_slot)))
+	{
+		return false;
+	}
+	out->ht_off = at;
+	if (!plan_part(&at, (size_t)ht, sizeof(uint32_t)))
+	{
+		return false;
+	}
+	out->keys_off = at;
+	if (!plan_part(&at, pages, sizeof(uint64_t)))
+	{
+		return false;
+	}
+	out->storage_off = at;
+	if (!plan_part(&at, (size_t)pages + 1, CDB_PAGE_SIZE))
+	{
+		return false;
+	}
+	out->size = at;
 	return true;
 }
 
-/* Copy the next chunk of in-range records into it->buf. Caller holds the
- * shared lock. Returns true if anything was copied. */
-static bool iter_fill_rev(CandleDB_Iter* it)
+static bool host_valid(const cdb_host* host)
 {
-	CandleDB* db = it->db;
-	it->buf_len = 0;
-	it->buf_pos = 0;
-	uint32_t count = 0;
+	return host->open != NULL && host->close != NULL && host->lock != NULL && host->unlock != NULL &&
+	       host->sleep_ms != NULL;
+}
 
-	while (it->cur_leaf != CANDLEDB_INVALID_PAGE && count < CDB_ITER_CHUNK_RECS && it->buf_len < CDB_ITER_CHUNK_BYTES)
+size_t cdb_db_size(const cdb_config* config)
+{
+	db_plan plan;
+	if (config == NULL || !db_layout(config_pages(config), &plan))
 	{
-		uint8_t* lb = page_pin(db, it->cur_leaf);
-		if (!lb)
+		return 0;
+	}
+	return plan.size;
+}
+
+/* Lays an empty file out: zeroed symbol directory pages, then both meta pages - the format's last step, so an
+   interrupted format leaves a file of zero page bodies, which the next open formats again. */
+static dd_status db_format_fresh(cdb_db* db)
+{
+	meta_page* m = &db->meta[0];
+	uint32_t p;
+	dd_status s;
+	memset(db->scratch, 0, CDB_PAGE_SIZE);
+	for (p = CDB_SYMDIR_START; p < (uint32_t)(CDB_SYMDIR_START + CDB_SYMDIR_PAGES); ++p)
+	{
+		s = page_write_checked(db, p, db->scratch);
+		if (s != DD_OK)
 		{
-			it->cur_leaf = CANDLEDB_INVALID_PAGE;
+			return s;
+		}
+	}
+	memset(m, 0, sizeof *m);
+	m->magic = CDB_MAGIC;
+	m->txn_id = 1;
+	m->total_pages = CDB_RESERVED_PAGES;
+	m->freelist_head = CDB_INVALID_PAGE;
+	m->symbol_count = 0;
+	m->reader_epoch = 1;
+	db->meta[1] = *m;
+	db->meta[1].txn_id = 0; /* B is the older */
+	db->active_meta = 0;
+	s = meta_write(db, 0);
+	if (s == DD_OK)
+	{
+		s = meta_write(db, 1);
+	}
+	if (s == DD_OK)
+	{
+		s = io_fsync(db);
+	}
+	return s;
+}
+
+/* An interrupted format leaves only zero page bodies. Require a checksummed first directory page to distinguish
+   it from an unrelated file of zeros, and the last directory checksum at the full reserved length. */
+static dd_status db_blank(cdb_db* db, uint64_t size, bool full_directory, bool* blank)
+{
+	uint64_t pages = (size + CDB_PAGE_SIZE - 1) / CDB_PAGE_SIZE;
+	uint32_t zero_crc;
+	uint64_t p;
+	*blank = size == 0;
+	if (size < (uint64_t)(CDB_SYMDIR_START + 1) * CDB_PAGE_SIZE)
+	{
+		return DD_OK;
+	}
+	memset(db->scratch, 0, CDB_PAGE_SIZE);
+	zero_crc = page_crc(db, db->scratch);
+	*blank = true;
+	for (p = 0; p < pages && *blank; ++p)
+	{
+		uint32_t stored;
+		size_t i;
+		dd_status s = io_read(db, (uint32_t)p, db->scratch, true);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		for (i = 0; i < PAGE_BODY && *blank; ++i)
+		{
+			*blank = db->scratch[i] == 0;
+		}
+		stored = get_u32(db->scratch + PAGE_CRC_OFF);
+		if (p < CDB_SYMDIR_START)
+		{
+			*blank = *blank && stored == 0;
+		}
+		else if (p == CDB_SYMDIR_START || (full_directory && p + 1 == pages))
+		{
+			*blank = *blank && stored == zero_crc;
+		}
+		else
+		{
+			*blank = *blank && (stored == 0 || stored == zero_crc);
+		}
+	}
+	return DD_OK;
+}
+
+/* Formats an empty file, or reads both meta pages of a database. */
+static dd_status db_load(cdb_db* db)
+{
+	uint64_t size = db->file.reader.size(db->file.reader.ctx);
+	uint64_t reserved = (uint64_t)CDB_RESERVED_PAGES * CDB_PAGE_SIZE;
+	uint32_t active = 0;
+	dd_status s;
+	bool blank = false;
+	if (size == UINT64_MAX)
+	{
+		return note(db, DD_IO, CDB_INVALID_PAGE, host_os_error(db), "the file size could not be read");
+	}
+	if (size >= reserved)
+	{
+		s = io_read(db, CDB_META_A_PAGE, (uint8_t*)&db->meta_read[0], false);
+		if (s == DD_OK)
+		{
+			s = io_read(db, CDB_META_B_PAGE, (uint8_t*)&db->meta_read[1], false);
+		}
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		if (meta_pick(db, &db->meta_read[0], &db->meta_read[1], &active))
+		{
+			s = meta_check_extent(db, active, size);
+			if (s != DD_OK)
+			{
+				return s;
+			}
+			db->meta[0] = db->meta_read[0];
+			db->meta[1] = db->meta_read[1];
+			db->active_meta = active;
+			return DD_OK;
+		}
+	}
+	if (!db->readonly && size <= reserved)
+	{
+		s = db_blank(db, size, size == reserved, &blank);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		if (blank)
+		{
+			return db_format_fresh(db);
+		}
+	}
+	return note(db, DD_MALFORMED, CDB_INVALID_PAGE, 0, "no valid meta page: not a database of this format");
+}
+
+/* The file's structures are read and written in the processor's byte order, and the format is little-endian. */
+static bool processor_little_endian(void)
+{
+	const uint32_t one = 1;
+	uint8_t low = 0;
+	memcpy(&low, &one, 1);
+	return low == 1;
+}
+
+dd_status cdb_db_init(dd_slice_u8 block, const cdb_config* config, cdb_db** out, dd_error* error)
+{
+	db_plan plan;
+	cdb_db* db;
+	dd_error opened;
+	uint32_t i;
+	dd_status s;
+	if (config == NULL || out == NULL || !host_valid(&config->host) || config->path.p == NULL || config->path.len == 0)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a store needs a config, a host and a path");
+	}
+	if (!processor_little_endian())
+	{
+		return fail_text(error, DD_UNSUPPORTED, "the store runs only on a little-endian processor");
+	}
+	if (!db_layout(config_pages(config), &plan))
+	{
+		return fail_text(error, DD_TOO_LARGE, "the cache is larger than a block can hold");
+	}
+	if (block.p == NULL || block.len < plan.size || ((uintptr_t)block.p & 7u) != 0)
+	{
+		return fail_text(error, DD_TOO_SMALL, "the block is smaller than cdb_db_size, or not aligned to 8");
+	}
+	db = (cdb_db*)(void*)block.p;
+	memset(db, 0, sizeof *db);
+	db->size = plan.size;
+	db->host = config->host;
+	db->readonly = config->readonly;
+	db->crc_hw = cdb_crc32c_hw_present();
+	db->cache_capacity = plan.pages;
+	db->slots = (cache_slot*)(void*)(block.p + plan.slots_off);
+	db->ht = (uint32_t*)(void*)(block.p + plan.ht_off);
+	db->ht_mask = plan.ht_size - 1;
+	db->flush_keys = (uint64_t*)(void*)(block.p + plan.keys_off);
+	db->storage = block.p + plan.storage_off;
+	db->scratch = db->storage + (size_t)plan.pages * CDB_PAGE_SIZE;
+	db->last.page = CDB_INVALID_PAGE;
+	for (i = 0; i < plan.pages; ++i)
+	{
+		cache_slot* slot = &db->slots[i];
+		memset(slot, 0, sizeof *slot);
+		slot->page_id = CDB_INVALID_PAGE;
+		slot->bytes = db->storage + (size_t)i * CDB_PAGE_SIZE;
+	}
+	for (i = 0; i < plan.ht_size; ++i)
+	{
+		db->ht[i] = HT_EMPTY;
+	}
+	memset(db->flush_keys, 0, (size_t)plan.pages * sizeof(uint64_t));
+
+	opened.status = DD_OK;
+	opened.text[0] = '\0';
+	s = db->host.open(db->host.ctx, config->path, config->readonly ? CDB_OPEN_READ : CDB_OPEN_WRITE, &db->file,
+	                  &opened);
+	if (s != DD_OK)
+	{
+		if (opened.status != s || opened.text[0] == '\0')
+		{
+			return fail_text(error, s, "the file could not be opened");
+		}
+		if (error != NULL)
+		{
+			*error = opened;
+		}
+		return s;
+	}
+	db->file_open = true;
+	if (db->file.reader.size == NULL || db->file.reader.read_at == NULL ||
+	    (!db->readonly && db->file.writer.write_at == NULL))
+	{
+		s = note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0, "the host did not supply the required file operations");
+	}
+	else
+	{
+		s = file_lock(db, !db->readonly);
+		if (s == DD_OK)
+		{
+			s = db_load(db);
+			file_unlock(db);
+		}
+	}
+	if (s != DD_OK)
+	{
+		if (error != NULL)
+		{
+			*error = db->last.error;
+			error->status = s;
+		}
+		db->host.close(db->host.ctx, &db->file);
+		db->file_open = false;
+		return s;
+	}
+	*out = db;
+	cdb_audit(db, "cdb_db_init");
+	return DD_OK;
+}
+
+dd_status cdb_db_create(const cdb_config* config, const dd_allocator* alloc, cdb_db** out, dd_error* error)
+{
+	size_t size = cdb_db_size(config);
+	uint8_t* p;
+	dd_status s;
+	if (alloc == NULL || out == NULL || size == 0)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a store needs a config, an allocator and an output");
+	}
+	p = (uint8_t*)dd_alloc(alloc, size);
+	if (p == NULL)
+	{
+		return fail_text(error, DD_NO_MEMORY, "the allocator refused the store's block");
+	}
+	s = cdb_db_init(dd_slice_u8_make(p, size), config, out, error);
+	if (s != DD_OK)
+	{
+		dd_free(alloc, p, size);
+	}
+	return s;
+}
+
+void cdb_db_close(cdb_db* db)
+{
+	if (db == NULL || !db->file_open)
+	{
+		return;
+	}
+	txn_rollback(db);
+	db->host.close(db->host.ctx, &db->file);
+	db->file_open = false;
+}
+
+void cdb_db_destroy(cdb_db* db, const dd_allocator* alloc)
+{
+	if (db == NULL)
+	{
+		return;
+	}
+	cdb_db_close(db);
+	dd_free(alloc, db, db->size);
+}
+
+uint32_t cdb_version(void)
+{
+	return CDB_VERSION;
+}
+
+uint32_t cdb_format_version(void)
+{
+	return (uint32_t)(CDB_MAGIC & UINT64_C(0xFF));
+}
+
+void cdb_db_last_error(const cdb_db* db, cdb_diagnostic* out)
+{
+	if (out == NULL)
+	{
+		return;
+	}
+	if (db == NULL)
+	{
+		memset(out, 0, sizeof *out);
+		out->page = CDB_INVALID_PAGE;
+		(void)fail_text(&out->error, DD_INVALID_ARGUMENT, "no store");
+		return;
+	}
+	*out = db->last;
+}
+
+/* ---- Point lookups ------------------------------------------------------------------------------------------ */
+
+/* dir: 0 the exact key, -1 the greatest key not above it, +1 the smallest not below it. */
+static dd_status lookup_key(cdb_db* db, uint64_t symbol, uint64_t time, uint32_t seq, int32_t dir, dd_slice_u8 value,
+                            cdb_found* out)
+{
+	uint32_t root_pg = 0;
+	uint32_t leaf_pg;
+	uint64_t steps = 0;
+	descent d;
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = symdir_lookup(db, symbol, &root_pg, false);
+	if (s != DD_OK)
+	{
+		file_unlock(db);
+		return s;
+	}
+	s = descend(db, root_pg, time, seq, &d);
+	if (s != DD_OK)
+	{
+		file_unlock(db);
+		return s;
+	}
+	/* A neighbouring leaf lies wholly on one side of the target, so the same search there lands on its first slot
+	   or past its last, as needed. */
+	leaf_pg = d.leaf_page;
+	s = DD_NOT_FOUND;
+	while (leaf_pg != CDB_INVALID_PAGE)
+	{
+		uint8_t* lb = page_pin(db, leaf_pg);
+		bool exact = false;
+		uint32_t pos;
+		uint32_t hit = UINT32_MAX;
+		uint32_t next;
+		if (lb == NULL)
+		{
+			s = pin_failure(db);
 			break;
 		}
-		LeafHeader* lh = (LeafHeader*)lb;
-		uint32_t pv = lh->prev_leaf;
+		pos = leaf_find(lb, time, seq, &exact);
+		if (dir == 0)
+		{
+			hit = exact ? pos : UINT32_MAX;
+		}
+		else if (dir > 0)
+		{
+			hit = pos < leaf_count(lb) ? pos : UINT32_MAX;
+		}
+		else
+		{
+			hit = exact ? pos : (pos > 0 ? pos - 1 : UINT32_MAX);
+		}
+		if (hit != UINT32_MAX)
+		{
+			dd_view_u8 v;
+			if (!leaf_value(lb, hit, &v))
+			{
+				s = note(db, DD_MALFORMED, leaf_pg, 0, "a record's value lies outside its leaf");
+			}
+			else
+			{
+				leaf_key_at(lb, hit, &out->time, &out->seq);
+				out->len = v.len;
+				if (v.len > value.len)
+				{
+					s = DD_TOO_SMALL;
+				}
+				else
+				{
+					copy_bytes(value.p, v);
+					s = DD_OK;
+				}
+			}
+			page_unpin(db, leaf_pg);
+			break;
+		}
+		next = dir > 0 ? ((const leaf_header*)lb)->next_leaf : ((const leaf_header*)lb)->prev_leaf;
+		page_unpin(db, leaf_pg);
+		if (dir == 0)
+		{
+			break;
+		}
+		if (!chain_step(db, &steps, next))
+		{
+			s = DD_MALFORMED;
+			break;
+		}
+		leaf_pg = next;
+	}
+	file_unlock(db);
+	return s;
+}
+
+dd_status cdb_get(cdb_db* db, uint64_t symbol, uint64_t time, uint32_t seq, dd_slice_u8 value, cdb_found* out,
+                  dd_error* error)
+{
+	if (db == NULL || out == NULL || (value.p == NULL && value.len != 0))
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a lookup needs a store, an output and a buffer");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = lookup_key(db, symbol, time, seq, 0, value, out);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+dd_status cdb_get_le(cdb_db* db, uint64_t symbol, uint64_t time, dd_slice_u8 value, cdb_found* out, dd_error* error)
+{
+	if (db == NULL || out == NULL || (value.p == NULL && value.len != 0))
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a lookup needs a store, an output and a buffer");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = lookup_key(db, symbol, time, UINT32_MAX, -1, value, out);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+dd_status cdb_get_ge(cdb_db* db, uint64_t symbol, uint64_t time, dd_slice_u8 value, cdb_found* out, dd_error* error)
+{
+	if (db == NULL || out == NULL || (value.p == NULL && value.len != 0))
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a lookup needs a store, an output and a buffer");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = lookup_key(db, symbol, time, 0, 1, value, out);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+/* ---- Fixed-width symbols ------------------------------------------------------------------------------------ */
+
+static dd_status symbol_define(cdb_db* db, uint64_t symbol, uint32_t record_size)
+{
+	uint32_t root_pg = 0;
+	uint8_t* rb;
+	root_page* root;
+	dd_status s;
+	if (fixed_cap(record_size) < FIXED_MIN_ROWS)
+	{
+		return note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0, "a record size must be 1 to CDB_MAX_RECORD_SIZE");
+	}
+	s = write_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = symdir_lookup(db, symbol, &root_pg, true);
+	if (s != DD_OK)
+	{
+		return write_failed(db, s);
+	}
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		return write_failed(db, pin_failure(db));
+	}
+	root = (root_page*)rb;
+	if (root->record_size == record_size)
+	{
+		page_unpin(db, root_pg);
+	}
+	else if (root->record_size != 0 || root->record_count > 0 || root->first_leaf != CDB_INVALID_PAGE)
+	{
+		/* Declared once: switching silently would let two writers disagree about the size unnoticed. */
+		page_unpin(db, root_pg);
+		return write_failed(db, note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0,
+		                             "the symbol has records, or another record size"));
+	}
+	else
+	{
+		root->record_size = record_size;
+		page_dirty(db, root_pg);
+		page_unpin(db, root_pg);
+	}
+	return write_done(db, true, "cdb_symbol_define");
+}
+
+dd_status cdb_symbol_define(cdb_db* db, uint64_t symbol, uint32_t record_size, dd_error* error)
+{
+	if (db == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "no store");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = symbol_define(db, symbol, record_size);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+/* Walks a fixed-width symbol's records in [time_lo, time_hi], counting them into *count and, when out is not null,
+   copying their payloads there, cap records at most. The caller holds the shared lock. */
+static dd_status read_range_walk(cdb_db* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi, uint32_t r,
+                                 uint8_t* out, size_t cap, size_t* count)
+{
+	uint32_t leaf = CDB_INVALID_PAGE;
+	uint32_t slot = 0;
+	uint64_t gen = db->err_gen;
+	uint64_t steps = 0;
+	size_t total = 0;
+	cursor_seek(db, symbol, time_lo, 0, time_hi, &leaf, &slot, NULL, NULL);
+	if (db->err_gen != gen)
+	{
+		/* Positioning stopped at a page it could not read: that is not "no records". */
+		return db->last.error.status;
+	}
+	while (leaf != CDB_INVALID_PAGE)
+	{
+		uint8_t* lb = page_pin(db, leaf);
+		const leaf_header* lh;
+		bool exact = false;
+		uint32_t end;
+		uint32_t next;
+		bool last;
+		if (lb == NULL)
+		{
+			return pin_failure(db);
+		}
+		lh = (const leaf_header*)lb;
+		if (lh->record_size != r)
+		{
+			page_unpin(db, leaf);
+			return note(db, DD_MALFORMED, leaf, 0, "a leaf's record size is not its symbol's");
+		}
+		/* Every seq at time_hi, up to and including UINT32_MAX. */
+		end = leaf_find(lb, time_hi, UINT32_MAX, &exact);
+		if (exact)
+		{
+			end += 1;
+		}
+		last = end < leaf_count(lb);
+		if (end > slot)
+		{
+			uint32_t avail = end - slot;
+			if (out != NULL)
+			{
+				if (avail > cap - total)
+				{
+					page_unpin(db, leaf);
+					return note(db, DD_MALFORMED, leaf, 0, "the range holds more records than were counted");
+				}
+				memcpy(out + total * r, lb + fixed_vals_off(fixed_cap(r)) + (size_t)slot * r, (size_t)avail * r);
+			}
+			total += avail;
+		}
+		next = lh->next_leaf;
+		page_unpin(db, leaf);
+		if (last)
+		{
+			break;
+		}
+		if (!chain_step(db, &steps, next))
+		{
+			return DD_MALFORMED;
+		}
+		leaf = next;
+		slot = 0;
+	}
+	*count = total;
+	return DD_OK;
+}
+
+static dd_status read_range(cdb_db* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi, dd_slice_u8 out,
+                            size_t* count)
+{
+	uint32_t root_pg = 0;
+	uint32_t r;
+	uint8_t* rb;
+	size_t total = 0;
+	size_t bytes = 0;
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = symdir_lookup(db, symbol, &root_pg, false);
+	if (s != DD_OK)
+	{
+		file_unlock(db);
+		return s;
+	}
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		file_unlock(db);
+		return pin_failure(db);
+	}
+	r = ((const root_page*)rb)->record_size;
+	page_unpin(db, root_pg);
+	if (r == 0)
+	{
+		file_unlock(db);
+		return note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0, "the symbol is variable-width");
+	}
+	/* Count first, under the same lock, so a buffer too small is left untouched. */
+	s = read_range_walk(db, symbol, time_lo, time_hi, r, NULL, 0, &total);
+	if (s == DD_OK && (!dd_mul_size(total, r, &bytes) || bytes > out.len))
+	{
+		s = out.len == 0 ? DD_OK : DD_TOO_SMALL;
+		if (s == DD_OK)
+		{
+			bytes = 0;
+		}
+	}
+	if (s == DD_OK && bytes != 0)
+	{
+		s = read_range_walk(db, symbol, time_lo, time_hi, r, out.p, total, &total);
+	}
+	file_unlock(db);
+	if (s == DD_OK || s == DD_TOO_SMALL)
+	{
+		*count = total;
+	}
+	return s;
+}
+
+dd_status cdb_read_range(cdb_db* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi, dd_slice_u8 out,
+                         size_t* count, dd_error* error)
+{
+	if (db == NULL || count == NULL || time_hi < time_lo || (out.p == NULL && out.len != 0))
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT,
+		                 "a range read needs a store, a count, a buffer and an ordered range");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = read_range(db, symbol, time_lo, time_hi, out, count);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+/* ---- Batches ------------------------------------------------------------------------------------------------ */
+
+enum
+{
+	BATCH_PUT = 0,
+	BATCH_UPSERT = 1,
+	BATCH_DEL = 2,
+	BATCH_META = 3
+};
+
+typedef struct batch_record
+{
+	uint64_t symbol;
+	uint64_t time;
+	uint32_t seq;
+	uint32_t offset;  /* into the batch's bytes: the value, or a metadata entry's key and then its value */
+	uint32_t length;  /* the value's */
+	uint32_t index;   /* the order it was added in, which breaks ties */
+	uint32_t key_len; /* a metadata entry's */
+	uint32_t op;
+} batch_record;
+
+_Static_assert(sizeof(batch_record) == 40, "a batch record is 40 bytes");
+
+struct cdb_batch
+{
+	size_t size;               /* the block's */
+	const dd_allocator* alloc; /* where it grows; null: within the block */
+	batch_record* records;     /* puts, deletes and metadata, in the order added until a write sorts them */
+	size_t count;
+	size_t cap;
+	size_t metas; /* how many of the records are metadata */
+	uint8_t* bytes;
+	size_t used;
+	size_t bytes_cap;
+	batch_record* block_records; /* the block's own arrays, which the batch returns to when freed */
+	uint8_t* block_bytes;
+	size_t block_cap;
+	size_t block_bytes_cap;
+};
+
+typedef struct batch_plan
+{
+	size_t records_off;
+	size_t bytes_off;
+	size_t size;
+	size_t records;
+	size_t bytes;
+} batch_plan;
+
+static bool batch_layout(const cdb_batch_config* config, batch_plan* out)
+{
+	size_t at;
+	out->records = config != NULL && config->records != 0 ? config->records : 64;
+	out->bytes = config != NULL && config->bytes != 0 ? config->bytes : 4096;
+	if (!dd_align_size(sizeof(cdb_batch), 8, &at))
+	{
+		return false;
+	}
+	out->records_off = at;
+	if (!plan_part(&at, out->records, sizeof(batch_record)))
+	{
+		return false;
+	}
+	out->bytes_off = at;
+	if (!plan_part(&at, out->bytes, 1))
+	{
+		return false;
+	}
+	out->size = at;
+	return true;
+}
+
+size_t cdb_batch_size(const cdb_batch_config* config)
+{
+	batch_plan plan;
+	return batch_layout(config, &plan) ? plan.size : 0;
+}
+
+dd_status cdb_batch_init(dd_slice_u8 block, const cdb_batch_config* config, cdb_batch** out)
+{
+	batch_plan plan;
+	cdb_batch* b;
+	if (out == NULL || !batch_layout(config, &plan))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	if (block.p == NULL || block.len < plan.size || ((uintptr_t)block.p & 7u) != 0)
+	{
+		return DD_TOO_SMALL;
+	}
+	b = (cdb_batch*)(void*)block.p;
+	memset(b, 0, sizeof *b);
+	b->size = plan.size;
+	b->alloc = config != NULL ? config->alloc : NULL;
+	b->block_records = (batch_record*)(void*)(block.p + plan.records_off);
+	b->block_bytes = block.p + plan.bytes_off;
+	b->block_cap = plan.records;
+	b->block_bytes_cap = plan.bytes;
+	b->records = b->block_records;
+	b->cap = b->block_cap;
+	b->bytes = b->block_bytes;
+	b->bytes_cap = b->block_bytes_cap;
+	*out = b;
+	return DD_OK;
+}
+
+dd_status cdb_batch_create(const cdb_batch_config* config, const dd_allocator* alloc, cdb_batch** out)
+{
+	size_t size = cdb_batch_size(config);
+	uint8_t* p;
+	dd_status s;
+	if (alloc == NULL || out == NULL || size == 0)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	p = (uint8_t*)dd_alloc(alloc, size);
+	if (p == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	s = cdb_batch_init(dd_slice_u8_make(p, size), config, out);
+	if (s != DD_OK)
+	{
+		dd_free(alloc, p, size);
+	}
+	return s;
+}
+
+void cdb_batch_clear(cdb_batch* batch)
+{
+	if (batch == NULL)
+	{
+		return;
+	}
+	batch->count = 0;
+	batch->metas = 0;
+	batch->used = 0;
+}
+
+void cdb_batch_free(cdb_batch* batch)
+{
+	if (batch == NULL)
+	{
+		return;
+	}
+	if (batch->records != batch->block_records)
+	{
+		dd_free(batch->alloc, batch->records, batch->cap * sizeof(batch_record));
+		batch->records = batch->block_records;
+		batch->cap = batch->block_cap;
+	}
+	if (batch->bytes != batch->block_bytes)
+	{
+		dd_free(batch->alloc, batch->bytes, batch->bytes_cap);
+		batch->bytes = batch->block_bytes;
+		batch->bytes_cap = batch->block_bytes_cap;
+	}
+	cdb_batch_clear(batch);
+}
+
+void cdb_batch_destroy(cdb_batch* batch, const dd_allocator* alloc)
+{
+	if (batch == NULL)
+	{
+		return;
+	}
+	cdb_batch_free(batch);
+	dd_free(alloc, batch, batch->size);
+}
+
+size_t cdb_batch_count(const cdb_batch* batch)
+{
+	return batch != NULL ? batch->count - batch->metas : 0;
+}
+
+/* The next capacity for an array that needs need: twice what it has, or need. False when that does not fit. */
+static bool batch_next_cap(size_t cap, size_t need, size_t* out)
+{
+	size_t next;
+	if (!dd_mul_size(cap, 2, &next))
+	{
+		return false;
+	}
+	*out = next > need ? next : need;
+	return true;
+}
+
+static dd_status batch_reserve_records(cdb_batch* b, size_t need)
+{
+	size_t cap;
+	size_t bytes;
+	batch_record* p;
+	if (need <= b->cap)
+	{
+		return DD_OK;
+	}
+	if (b->alloc == NULL)
+	{
+		return DD_LIMIT;
+	}
+	if (!batch_next_cap(b->cap, need, &cap) || !dd_mul_size(cap, sizeof(batch_record), &bytes))
+	{
+		return DD_TOO_LARGE;
+	}
+	p = (batch_record*)dd_alloc(b->alloc, bytes);
+	if (p == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	if (b->count != 0)
+	{
+		memcpy(p, b->records, b->count * sizeof(batch_record));
+	}
+	if (b->records != b->block_records)
+	{
+		dd_free(b->alloc, b->records, b->cap * sizeof(batch_record));
+	}
+	b->records = p;
+	b->cap = cap;
+	return DD_OK;
+}
+
+static dd_status batch_reserve_bytes(cdb_batch* b, size_t need)
+{
+	size_t cap;
+	uint8_t* p;
+	if (need <= b->bytes_cap)
+	{
+		return DD_OK;
+	}
+	if (b->alloc == NULL)
+	{
+		return DD_LIMIT;
+	}
+	if (!batch_next_cap(b->bytes_cap, need, &cap))
+	{
+		return DD_TOO_LARGE;
+	}
+	p = (uint8_t*)dd_alloc(b->alloc, cap);
+	if (p == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	if (b->used != 0)
+	{
+		memcpy(p, b->bytes, b->used);
+	}
+	if (b->bytes != b->block_bytes)
+	{
+		dd_free(b->alloc, b->bytes, b->bytes_cap);
+	}
+	b->bytes = p;
+	b->bytes_cap = cap;
+	return DD_OK;
+}
+
+static dd_status batch_append(cdb_batch* b, uint32_t op, uint64_t symbol, uint64_t time, uint32_t seq, dd_string key,
+                              dd_view_u8 value)
+{
+	size_t need;
+	size_t total;
+	batch_record* e;
+	dd_status s;
+	if ((value.p == NULL && value.len != 0) || (key.p == NULL && key.len != 0))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	if (!dd_add_size(key.len, value.len, &total) || !dd_add_size(b->used, total, &need) || need > UINT32_MAX ||
+	    b->count >= UINT32_MAX)
+	{
+		return DD_LIMIT;
+	}
+	s = batch_reserve_records(b, b->count + 1);
+	if (s == DD_OK)
+	{
+		s = batch_reserve_bytes(b, need);
+	}
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	e = &b->records[b->count];
+	e->symbol = symbol;
+	e->time = time;
+	e->seq = seq;
+	e->offset = (uint32_t)b->used;
+	e->length = (uint32_t)value.len;
+	e->index = (uint32_t)b->count;
+	e->key_len = (uint32_t)key.len;
+	e->op = op;
+	copy_bytes(b->bytes + b->used, dd_string_bytes(key));
+	copy_bytes(b->bytes + b->used + key.len, value);
+	b->used = need;
+	b->count += 1;
+	if (op == BATCH_META)
+	{
+		b->metas += 1;
+	}
+	return DD_OK;
+}
+
+dd_status cdb_batch_put(cdb_batch* batch, uint64_t symbol, uint64_t time, uint32_t seq, dd_view_u8 value,
+                        uint32_t flags)
+{
+	if (batch == NULL || value.len > CDB_MAX_VALUE || (flags & ~(uint32_t)CDB_PUT_OVERWRITE) != 0)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	return batch_append(batch, (flags & CDB_PUT_OVERWRITE) != 0 ? (uint32_t)BATCH_UPSERT : (uint32_t)BATCH_PUT, symbol,
+	                    time, seq, dd_string_make(NULL, 0), value);
+}
+
+dd_status cdb_batch_del(cdb_batch* batch, uint64_t symbol, uint64_t time, uint32_t seq)
+{
+	if (batch == NULL)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	return batch_append(batch, BATCH_DEL, symbol, time, seq, dd_string_make(NULL, 0), dd_view_u8_make(NULL, 0));
+}
+
+dd_status cdb_batch_put_meta(cdb_batch* batch, dd_string key, dd_view_u8 value)
+{
+	if (batch == NULL || key.len == 0 || key.len > CDB_MAX_META_KEY || value.len > CDB_META_CAPACITY)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	return batch_append(batch, BATCH_META, 0, 0, 0, key, value);
+}
+
+/* The write's order: data by (symbol, time, seq), then metadata; ties by the order added. */
+static bool batch_before(const batch_record* a, const batch_record* b)
+{
+	bool am = a->op == BATCH_META;
+	bool bm = b->op == BATCH_META;
+	if (am != bm)
+	{
+		return bm;
+	}
+	if (!am)
+	{
+		int32_t k;
+		if (a->symbol != b->symbol)
+		{
+			return a->symbol < b->symbol;
+		}
+		k = key_cmp(a->time, a->seq, b->time, b->seq);
+		if (k != 0)
+		{
+			return k < 0;
+		}
+	}
+	return a->index < b->index;
+}
+
+static void batch_sift(batch_record* r, size_t root, size_t end)
+{
+	for (;;)
+	{
+		size_t child = 2 * root + 1;
+		size_t best = root;
+		batch_record t;
+		if (child < end && batch_before(&r[best], &r[child]))
+		{
+			best = child;
+		}
+		if (child + 1 < end && batch_before(&r[best], &r[child + 1]))
+		{
+			best = child + 1;
+		}
+		if (best == root)
+		{
+			return;
+		}
+		t = r[root];
+		r[root] = r[best];
+		r[best] = t;
+		root = best;
+	}
+}
+
+/* Heapsort, in place: the order is total, since every record has its own index. */
+static void batch_sort(batch_record* r, size_t n)
+{
+	size_t i;
+	if (n < 2)
+	{
+		return;
+	}
+	for (i = n / 2; i > 0; --i)
+	{
+		batch_sift(r, i - 1, n);
+	}
+	for (i = n - 1; i > 0; --i)
+	{
+		batch_record t = r[0];
+		r[0] = r[i];
+		r[i] = t;
+		batch_sift(r, 0, i);
+	}
+}
+
+/* ---- User metadata, in the meta page: [u16 klen][u16 vlen][key][value]... ------------------------------------ */
+
+static uint32_t meta_len(const meta_page* m)
+{
+	return min_u32(m->user_meta_len, CDB_META_CAPACITY);
+}
+
+/* Where key's entry starts in the user metadata, and its length; UINT32_MAX when it has none. */
+static uint32_t meta_kv_locate(const meta_page* m, dd_string key, uint32_t* entry_len)
+{
+	uint32_t len = meta_len(m);
+	uint32_t o = 0;
+	while (len - o >= 4)
+	{
+		uint32_t kl = get_u16(m->user_meta + o);
+		uint32_t vl = get_u16(m->user_meta + o + 2);
+		uint32_t entry = 4u + kl + vl;
+		if (entry > len - o)
+		{
+			break;
+		}
+		if (kl == key.len && key.len != 0 && memcmp(m->user_meta + o + 4, key.p, key.len) == 0)
+		{
+			*entry_len = entry;
+			return o;
+		}
+		o += entry;
+	}
+	return UINT32_MAX;
+}
+
+static dd_status meta_kv_set(cdb_db* db, meta_page* m, dd_string key, dd_view_u8 value)
+{
+	uint32_t entry_len = 0;
+	uint32_t at;
+	uint32_t need;
+	uint8_t* p;
+	if (m->user_meta_len > CDB_META_CAPACITY)
+	{
+		return note(db, DD_MALFORMED, CDB_INVALID_PAGE, 0, "the meta page's user metadata overruns it");
+	}
+	at = meta_kv_locate(m, key, &entry_len);
+	if (at != UINT32_MAX)
+	{
+		memmove(m->user_meta + at, m->user_meta + at + entry_len, m->user_meta_len - at - entry_len);
+		m->user_meta_len -= entry_len;
+	}
+	if (value.len == 0)
+	{
+		return DD_OK; /* erased */
+	}
+	need = 4u + (uint32_t)key.len + (uint32_t)value.len;
+	if (need > CDB_META_CAPACITY - m->user_meta_len)
+	{
+		return note(db, DD_LIMIT, CDB_INVALID_PAGE, 0, "the user metadata would exceed CDB_META_CAPACITY");
+	}
+	p = m->user_meta + m->user_meta_len;
+	put_u16(p, (uint16_t)key.len);
+	put_u16(p + 2, (uint16_t)value.len);
+	copy_bytes(p + 4, dd_string_bytes(key));
+	copy_bytes(p + 4 + key.len, value);
+	m->user_meta_len += need;
+	return DD_OK;
+}
+
+static dd_status get_meta(cdb_db* db, dd_string key, dd_slice_u8 value, size_t* len)
+{
+	const meta_page* m;
+	uint32_t entry_len = 0;
+	uint32_t at;
+	uint32_t kl;
+	uint32_t vl;
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	m = meta_active(db);
+	at = meta_kv_locate(m, key, &entry_len);
+	if (at == UINT32_MAX)
+	{
+		file_unlock(db);
+		return DD_NOT_FOUND;
+	}
+	kl = get_u16(m->user_meta + at);
+	vl = get_u16(m->user_meta + at + 2);
+	*len = vl;
+	if (vl > value.len)
+	{
+		s = DD_TOO_SMALL;
+	}
+	else
+	{
+		copy_bytes(value.p, dd_view_u8_make(m->user_meta + at + 4 + kl, vl));
+	}
+	file_unlock(db);
+	return s;
+}
+
+dd_status cdb_get_meta(cdb_db* db, dd_string key, dd_slice_u8 value, size_t* len, dd_error* error)
+{
+	if (db == NULL || len == NULL || key.len == 0 || key.p == NULL || (value.p == NULL && value.len != 0))
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a metadata read needs a store, a key, a buffer and a length");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = get_meta(db, key, value, len);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+static dd_status batch_write(cdb_db* db, cdb_batch* b, uint32_t flags)
+{
+	bool sync = (flags & CDB_WRITE_NOSYNC) == 0;
+	bool have_symbol = false;
+	uint64_t symbol = 0;
+	uint32_t root_pg = CDB_INVALID_PAGE;
+	size_t i;
+	dd_status s;
+	if (b->count == 0)
+	{
+		return DD_OK;
+	}
+	s = write_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	/* Grouped by symbol, so the directory is searched once a symbol; ties apply in the order they were added. */
+	batch_sort(b->records, b->count);
+	for (i = 0; i < b->count; ++i)
+	{
+		const batch_record* e = &b->records[i];
+		dd_view_u8 value;
+		if (e->op == BATCH_META)
+		{
+			s = meta_kv_set(db, meta_active(db), dd_string_make(b->bytes + e->offset, e->key_len),
+			                dd_view_u8_make(b->bytes + e->offset + e->key_len, e->length));
+			if (s != DD_OK)
+			{
+				return write_failed(db, s);
+			}
+			continue;
+		}
+		if (!have_symbol || e->symbol != symbol)
+		{
+			s = symdir_lookup(db, e->symbol, &root_pg, false);
+			if (s == DD_NOT_FOUND)
+			{
+				root_pg = CDB_INVALID_PAGE;
+			}
+			else if (s != DD_OK)
+			{
+				return write_failed(db, s);
+			}
+			symbol = e->symbol;
+			have_symbol = true;
+		}
+		if (root_pg == CDB_INVALID_PAGE)
+		{
+			if (e->op == BATCH_DEL)
+			{
+				continue; /* nothing to remove */
+			}
+			s = symdir_lookup(db, e->symbol, &root_pg, true);
+			if (s != DD_OK)
+			{
+				return write_failed(db, s);
+			}
+		}
+		value = dd_view_u8_make(b->bytes + e->offset, e->length);
+		if (e->op == BATCH_DEL)
+		{
+			s = symbol_delete(db, root_pg, e->time, e->seq);
+			if (s == DD_NOT_FOUND)
+			{
+				s = DD_OK;
+			}
+		}
+		else
+		{
+			bool replaced = false;
+			s = symbol_insert(db, root_pg, e->time, e->seq, value, e->op == BATCH_UPSERT, &replaced);
+		}
+		if (s != DD_OK)
+		{
+			return write_failed(db, s);
+		}
+	}
+	return write_done(db, sync, "cdb_write");
+}
+
+dd_status cdb_write(cdb_db* db, cdb_batch* batch, uint32_t flags, dd_error* error)
+{
+	if (db == NULL || batch == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a write needs a store and a batch");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = batch_write(db, batch, flags);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+dd_status cdb_sync(cdb_db* db, dd_error* error)
+{
+	if (db == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "no store");
+	}
+	if (db->readonly)
+	{
+		return DD_OK;
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = file_lock(db, true);
+		if (result == DD_OK)
+		{
+			result = io_fsync(db);
+			file_unlock(db);
+		}
+		return finish(db, gen_before, result, error);
+	}
+}
+
+/* ---- Scans -------------------------------------------------------------------------------------------------- */
+
+/* Records are copied out of the leaves a chunk at a time. In non-blocking mode the shared lock is dropped between
+   chunks, so a writer waits for one chunk rather than the whole scan; whenever the commit counter has moved, the
+   cursor descends again from just past the last key it gave. */
+
+typedef struct iter_sub /* a cursor of a merged scan */
+{
+	uint64_t symbol;
+	uint64_t key_time; /* the key at (leaf, slot) */
+	uint64_t hops;     /* the leaves stepped to since the cursor was placed: a chain that loops is cut off */
+	uint32_t leaf;     /* CDB_INVALID_PAGE: finished */
+	uint32_t slot;
+	uint32_t key_seq;
+	uint32_t pad;
+} iter_sub;
+
+struct cdb_iter
+{
+	size_t size; /* the block's */
+	cdb_db* db;
+	uint64_t symbol;
+	uint64_t time_lo;
+	uint64_t time_hi;
+	uint8_t* buf; /* ITER_CHUNK_CAP: packed records */
+	size_t buf_len;
+	size_t buf_pos;
+	iter_sub* subs;
+	uint32_t* heap; /* indices into subs: a min-heap on their keys */
+	uint32_t sub_count;
+	uint32_t heap_len;
+	uint32_t cur_leaf; /* a single scan's cursor; CDB_INVALID_PAGE when the walk is finished */
+	uint32_t cur_slot;
+	uint64_t hops;      /* the leaves that cursor has stepped to since it was placed: a chain that loops is cut off */
+	uint64_t last_time; /* the last key given, once started */
+	uint64_t last_symbol;
+	uint64_t seen_txn;
+	uint64_t anchor_time; /* where a walk that has given nothing since it was started or sought resumes */
+	uint32_t anchor_seq;
+	uint32_t last_seq;
+	uint32_t last_copies; /* records given with the last key and symbol: a symbol listed twice yields two */
+	bool locked;          /* the shared lock is held for the iterator's life */
+	bool nonblocking;
+	bool reverse;
+	bool multi;
+	bool exhausted;
+	bool started;
+	cdb_diagnostic status; /* why the walk ended early; DD_OK otherwise */
+};
+
+typedef struct iter_plan
+{
+	size_t buf_off;
+	size_t subs_off;
+	size_t heap_off;
+	size_t size;
+	size_t subs;
+} iter_plan;
+
+static bool iter_layout(const cdb_scan* scan, iter_plan* out)
+{
+	size_t at;
+	out->subs = (scan->flags & CDB_SCAN_MERGE) != 0 ? scan->symbols.len : 0;
+	if (!dd_align_size(sizeof(cdb_iter), 8, &at))
+	{
+		return false;
+	}
+	out->buf_off = at;
+	if (!plan_part(&at, ITER_CHUNK_CAP, 1))
+	{
+		return false;
+	}
+	out->subs_off = at;
+	if (!plan_part(&at, out->subs, sizeof(iter_sub)))
+	{
+		return false;
+	}
+	out->heap_off = at;
+	if (!plan_part(&at, out->subs, sizeof(uint32_t)))
+	{
+		return false;
+	}
+	out->size = at;
+	return true;
+}
+
+size_t cdb_iter_size(const cdb_scan* scan)
+{
+	iter_plan plan;
+	return scan != NULL && iter_layout(scan, &plan) ? plan.size : 0;
+}
+
+/* Ends the walk early with the failure the store recorded last. */
+static void iter_fail(cdb_iter* it, dd_status status)
+{
+	if (it->status.error.status == DD_OK)
+	{
+		it->status = it->db->last;
+		it->status.error.status = status;
+	}
+	it->exhausted = true;
+}
+
+/* The positioning and filling helpers stop at a page they cannot read, which would look like the end of the range:
+   a short scan of a damaged file reported as complete. When the store recorded a failure since gen, the walk ends
+   with it. */
+static void iter_note(cdb_iter* it, uint64_t gen)
+{
+	const cdb_db* db = it->db;
+	if (db->err_gen != gen)
+	{
+		iter_fail(it, db->last.error.status != DD_OK ? db->last.error.status : DD_IO);
+	}
+}
+
+static void iter_position(cdb_iter* it, uint64_t time, uint32_t seq)
+{
+	it->hops = 0;
+	cursor_seek(it->db, it->symbol, time, seq, it->time_hi, &it->cur_leaf, &it->cur_slot, NULL, NULL);
+}
+
+static void iter_position_rev(cdb_iter* it, uint64_t time, uint32_t seq)
+{
+	it->hops = 0;
+	cursor_seek_rev(it->db, it->symbol, time, seq, it->time_lo, &it->cur_leaf, &it->cur_slot);
+}
+
+/* Appends record idx of a leaf to the chunk; false, with the cause recorded, when idx is not one of the leaf's records
+   or its value lies outside the leaf. */
+static bool chunk_append(cdb_iter* it, uint64_t symbol, const uint8_t* leaf, uint32_t leaf_pg, uint32_t idx)
+{
+	uint64_t t;
+	uint32_t s;
+	dd_view_u8 v;
+	uint8_t* p;
+	if (!leaf_value(leaf, idx, &v))
+	{
+		(void)note(it->db, DD_MALFORMED, leaf_pg, 0, "a record's value lies outside its leaf");
+		return false;
+	}
+	leaf_key_at(leaf, idx, &t, &s);
+	CDB_CHECK(it->buf_len + ITER_REC_HDR + v.len <= ITER_CHUNK_CAP);
+	p = it->buf + it->buf_len;
+	put_u64(p, symbol);
+	put_u64(p + 8, t);
+	put_u32(p + 16, s);
+	put_u32(p + 20, (uint32_t)v.len);
+	copy_bytes(p + ITER_REC_HDR, v);
+	it->buf_len += ITER_REC_HDR + v.len;
+	return true;
+}
+
+static bool chunk_full(const cdb_iter* it, uint32_t count)
+{
+	return count >= ITER_CHUNK_RECS || it->buf_len >= ITER_CHUNK_BYTES;
+}
+
+/* Copies the next chunk of in-range records, newest first. The caller holds the shared lock. True if anything was
+   copied. */
+static bool iter_fill_rev(cdb_iter* it)
+{
+	cdb_db* db = it->db;
+	uint32_t count = 0;
+	it->buf_len = 0;
+	it->buf_pos = 0;
+	while (it->cur_leaf != CDB_INVALID_PAGE && !chunk_full(it, count))
+	{
+		uint32_t leaf_pg = it->cur_leaf;
+		uint8_t* lb = page_pin(db, leaf_pg);
+		uint32_t records;
+		uint32_t prev;
 		bool past_end = false;
 		bool leaf_done = false;
-
-		if (it->cur_slot >= lh->record_count) it->cur_slot = lh->record_count ? lh->record_count - 1 : 0;
-
+		if (lb == NULL)
+		{
+			it->cur_leaf = CDB_INVALID_PAGE;
+			break;
+		}
+		records = leaf_count(lb);
+		prev = ((const leaf_header*)lb)->prev_leaf;
+		if (it->cur_slot >= records)
+		{
+			it->cur_slot = records != 0 ? records - 1 : 0;
+		}
 		for (;;)
 		{
-			if (lh->record_count == 0)
+			uint64_t t;
+			uint32_t s;
+			if (records == 0)
 			{
 				leaf_done = true;
 				break;
 			}
-			uint64_t t;
-			uint32_t s;
 			leaf_key_at(lb, it->cur_slot, &t, &s);
-			if (t < it->time_lo)
+			if (t < it->time_lo || !chunk_append(it, it->symbol, lb, leaf_pg, it->cur_slot))
 			{
 				past_end = true;
 				break;
 			}
-			if (!chunk_append(it, it->symbol, lb, it->cur_slot))
-			{
-				past_end = true;
-				break;
-			}
-			count++;
+			count += 1;
 			if (it->cur_slot == 0)
 			{
 				leaf_done = true;
 				break;
 			}
-			it->cur_slot--;
-			if (count >= CDB_ITER_CHUNK_RECS || it->buf_len >= CDB_ITER_CHUNK_BYTES) break;
+			it->cur_slot -= 1;
+			if (chunk_full(it, count))
+			{
+				break;
+			}
 		}
-		page_unpin(db, it->cur_leaf);
-
+		page_unpin(db, leaf_pg);
 		if (past_end)
 		{
-			it->cur_leaf = CANDLEDB_INVALID_PAGE;
+			it->cur_leaf = CDB_INVALID_PAGE;
 			break;
 		}
-		if (leaf_done)
+		if (!leaf_done)
 		{
-			it->cur_leaf = pv;
-			it->cur_slot = UINT32_MAX;
+			break; /* the chunk filled mid-leaf */
 		}
-		else break; /* chunk filled mid-leaf */
+		it->cur_leaf = chain_step(db, &it->hops, prev) ? prev : CDB_INVALID_PAGE;
+		it->cur_slot = UINT32_MAX;
 	}
-
-	if (it->cur_leaf == CANDLEDB_INVALID_PAGE) it->exhausted = true;
+	if (it->cur_leaf == CDB_INVALID_PAGE)
+	{
+		it->exhausted = true;
+	}
 	return it->buf_len > 0;
 }
 
-static bool iter_fill(CandleDB_Iter* it)
+static bool iter_fill(cdb_iter* it)
 {
-	CandleDB* db = it->db;
+	cdb_db* db = it->db;
+	uint32_t count = 0;
 	it->buf_len = 0;
 	it->buf_pos = 0;
-	uint32_t count = 0;
-
-	while (it->cur_leaf != CANDLEDB_INVALID_PAGE && count < CDB_ITER_CHUNK_RECS && it->buf_len < CDB_ITER_CHUNK_BYTES)
+	while (it->cur_leaf != CDB_INVALID_PAGE && !chunk_full(it, count))
 	{
-		uint8_t* lb = page_pin(db, it->cur_leaf);
-		if (!lb)
+		uint32_t leaf_pg = it->cur_leaf;
+		uint8_t* lb = page_pin(db, leaf_pg);
+		uint32_t records;
+		uint32_t next;
+		bool past_end = false;
+		if (lb == NULL)
 		{
-			it->cur_leaf = CANDLEDB_INVALID_PAGE;
+			it->cur_leaf = CDB_INVALID_PAGE;
 			break;
 		}
-		LeafHeader* lh = (LeafHeader*)lb;
-		uint32_t rc = lh->record_count;
-		uint32_t nx = lh->next_leaf;
-		bool past_end = false;
-
-		while (it->cur_slot < rc)
+		records = leaf_count(lb);
+		next = ((const leaf_header*)lb)->next_leaf;
+		while (it->cur_slot < records)
 		{
 			uint64_t t;
 			uint32_t s;
 			leaf_key_at(lb, it->cur_slot, &t, &s);
-			if (t > it->time_hi)
+			if (t > it->time_hi || !chunk_append(it, it->symbol, lb, leaf_pg, it->cur_slot))
 			{
 				past_end = true;
 				break;
 			}
-			if (!chunk_append(it, it->symbol, lb, it->cur_slot))
+			count += 1;
+			it->cur_slot += 1;
+			if (chunk_full(it, count))
 			{
-				past_end = true;
 				break;
 			}
-			count++;
-			it->cur_slot++;
-			if (count >= CDB_ITER_CHUNK_RECS || it->buf_len >= CDB_ITER_CHUNK_BYTES) break;
 		}
-		page_unpin(db, it->cur_leaf);
-
+		page_unpin(db, leaf_pg);
 		if (past_end)
 		{
-			it->cur_leaf = CANDLEDB_INVALID_PAGE;
+			it->cur_leaf = CDB_INVALID_PAGE;
 			break;
 		}
-		if (it->cur_slot >= rc)
+		if (it->cur_slot < records)
 		{
-			it->cur_leaf = nx;
-			it->cur_slot = 0;
+			break; /* the chunk filled mid-leaf */
 		}
-		else break; /* chunk filled mid-leaf */
+		it->cur_leaf = chain_step(db, &it->hops, next) ? next : CDB_INVALID_PAGE;
+		it->cur_slot = 0;
 	}
-
-	if (it->cur_leaf == CANDLEDB_INVALID_PAGE) it->exhausted = true;
+	if (it->cur_leaf == CDB_INVALID_PAGE)
+	{
+		it->exhausted = true;
+	}
 	return it->buf_len > 0;
 }
 
-/*----------------------------------------------------------------------------
- * Merged multi-symbol scan
- *--------------------------------------------------------------------------*/
+/* ---- Merged scans ------------------------------------------------------------------------------------------- */
 
-static int sub_cmp(const IterSub* a, const IterSub* b)
+static int32_t sub_cmp(const iter_sub* a, const iter_sub* b)
 {
-	int k = key_cmp(a->key_time, a->key_seq, b->key_time, b->key_seq);
-	if (k) return k;
-	return a->symbol < b->symbol ? -1 : (a->symbol > b->symbol ? 1 : 0);
+	int32_t k = key_cmp(a->key_time, a->key_seq, b->key_time, b->key_seq);
+	if (k != 0)
+	{
+		return k;
+	}
+	if (a->symbol != b->symbol)
+	{
+		return a->symbol < b->symbol ? -1 : 1;
+	}
+	return 0;
 }
 
-static void sub_settle(CandleDB_Iter* it, IterSub* s);
-
-static void heap_sift_down(CandleDB_Iter* it, uint32_t i)
+static void heap_sift_down(cdb_iter* it, uint32_t i)
 {
 	for (;;)
 	{
-		uint32_t l = 2 * i + 1, r = l + 1, m = i;
-		if (l < it->heap_len && sub_cmp(&it->subs[it->heap[l]], &it->subs[it->heap[m]]) < 0) m = l;
-		if (r < it->heap_len && sub_cmp(&it->subs[it->heap[r]], &it->subs[it->heap[m]]) < 0) m = r;
-		if (m == i) return;
-		uint32_t t = it->heap[i];
+		uint32_t l = 2 * i + 1;
+		uint32_t r = l + 1;
+		uint32_t m = i;
+		uint32_t t;
+		if (l < it->heap_len && sub_cmp(&it->subs[it->heap[l]], &it->subs[it->heap[m]]) < 0)
+		{
+			m = l;
+		}
+		if (r < it->heap_len && sub_cmp(&it->subs[it->heap[r]], &it->subs[it->heap[m]]) < 0)
+		{
+			m = r;
+		}
+		if (m == i)
+		{
+			return;
+		}
+		t = it->heap[i];
 		it->heap[i] = it->heap[m];
 		it->heap[m] = t;
 		i = m;
 	}
 }
 
-static void heap_pop(CandleDB_Iter* it)
+static void heap_pop(cdb_iter* it)
 {
-	it->heap_len--;
-	if (it->heap_len)
+	it->heap_len -= 1;
+	if (it->heap_len > 0)
 	{
 		it->heap[0] = it->heap[it->heap_len];
 		heap_sift_down(it, 0);
 	}
 }
 
-/* Re-seek every cursor to the first record at or after (time, seq) and
- * rebuild the heap. With `skip_ties`, records whose key is exactly
- * (time, seq) are dropped for symbols at or below `after_symbol` — those
- * were already emitted, and several symbols sharing one timestamp is the
- * normal case rather than the exception. Caller holds the shared lock. */
-static void multi_reposition(CandleDB_Iter* it, uint64_t time, uint32_t seq, bool skip_ties, uint64_t after_symbol)
+/* Moves a cursor to the next in-range record, or exhausts it. False only on a page failure. */
+static bool sub_settle(cdb_iter* it, iter_sub* s)
 {
-	it->heap_len = 0;
-	for (uint32_t i = 0; i < it->sub_count; i++)
-	{
-		IterSub* s = &it->subs[i];
-		cursor_seek(it->db, s->symbol, time, seq, it->time_hi, &s->leaf, &s->slot, &s->key_time, &s->key_seq);
-		if (s->leaf != CANDLEDB_INVALID_PAGE && skip_ties && s->key_time == time && s->key_seq == seq &&
-		    s->symbol <= after_symbol)
-		{
-			s->slot++;
-			sub_settle(it, s);
-		}
-		if (s->leaf != CANDLEDB_INVALID_PAGE) it->heap[it->heap_len++] = i;
-	}
-	for (int32_t i = (int32_t)it->heap_len / 2 - 1; i >= 0; i--) heap_sift_down(it, (uint32_t)i);
-}
-
-/* Move a cursor to the first in-range record at or after (leaf, slot),
- * following the leaf chain. Caller holds the shared lock. */
-static void sub_settle(CandleDB_Iter* it, IterSub* s)
-{
-	CandleDB* db = it->db;
-	while (s->leaf != CANDLEDB_INVALID_PAGE)
+	cdb_db* db = it->db;
+	while (s->leaf != CDB_INVALID_PAGE)
 	{
 		uint32_t pinned = s->leaf;
 		uint8_t* lb = page_pin(db, pinned);
-		if (!lb)
+		uint32_t next;
+		if (lb == NULL)
 		{
-			s->leaf = CANDLEDB_INVALID_PAGE;
-			return;
+			return false;
 		}
-		LeafHeader* lh = (LeafHeader*)lb;
-		if (s->slot < lh->record_count)
+		if (s->slot < leaf_count(lb))
 		{
 			uint64_t kt;
 			uint32_t ks;
 			leaf_key_at(lb, s->slot, &kt, &ks);
-			if (kt > it->time_hi) s->leaf = CANDLEDB_INVALID_PAGE;
+			if (kt > it->time_hi)
+			{
+				s->leaf = CDB_INVALID_PAGE;
+			}
 			else
 			{
 				s->key_time = kt;
 				s->key_seq = ks;
 			}
 			page_unpin(db, pinned);
+			return true;
+		}
+		next = ((const leaf_header*)lb)->next_leaf;
+		page_unpin(db, pinned);
+		if (!chain_step(db, &s->hops, next))
+		{
+			return false;
+		}
+		s->leaf = next;
+		s->slot = 0;
+	}
+	return true;
+}
+
+/* Seeks every cursor to the first record at or after (time, seq) and rebuilds the heap. With skip_ties, the records at
+   exactly (time, seq) that were given already are dropped: every symbol below after_symbol, and of after_symbol itself
+   the first given copies, since a symbol listed twice yields two. Several symbols at one timestamp is the normal case.
+   The caller holds the shared lock. */
+static void multi_reposition(cdb_iter* it, uint64_t time, uint32_t seq, bool skip_ties, uint64_t after_symbol,
+                             uint32_t given)
+{
+	uint64_t gen = it->db->err_gen;
+	uint32_t i;
+	it->heap_len = 0;
+	for (i = 0; i < it->sub_count; ++i)
+	{
+		iter_sub* s = &it->subs[i];
+		cursor_seek(it->db, s->symbol, time, seq, it->time_hi, &s->leaf, &s->slot, &s->key_time, &s->key_seq);
+		if (it->db->err_gen != gen)
+		{
 			return;
 		}
-		uint32_t nx = lh->next_leaf;
-		page_unpin(db, pinned);
-		s->leaf = nx;
-		s->slot = 0;
+		s->hops = 0;
+		if (s->leaf != CDB_INVALID_PAGE && skip_ties && s->key_time == time && s->key_seq == seq)
+		{
+			bool skip = s->symbol < after_symbol;
+			if (s->symbol == after_symbol && given > 0)
+			{
+				given -= 1;
+				skip = true;
+			}
+			if (skip)
+			{
+				s->slot += 1;
+				if (!sub_settle(it, s))
+				{
+					return;
+				}
+			}
+		}
+		if (s->leaf != CDB_INVALID_PAGE)
+		{
+			it->heap[it->heap_len] = i;
+			it->heap_len += 1;
+		}
+	}
+	for (i = it->heap_len / 2; i > 0; --i)
+	{
+		heap_sift_down(it, i - 1);
 	}
 }
 
-static bool iter_fill_multi(CandleDB_Iter* it)
+static bool iter_fill_multi(cdb_iter* it)
 {
-	CandleDB* db = it->db;
+	cdb_db* db = it->db;
+	uint32_t count = 0;
 	it->buf_len = 0;
 	it->buf_pos = 0;
-	uint32_t count = 0;
-
-	while (it->heap_len > 0 && count < CDB_ITER_CHUNK_RECS && it->buf_len < CDB_ITER_CHUNK_BYTES)
+	while (it->heap_len > 0 && !chunk_full(it, count))
 	{
-		IterSub* s = &it->subs[it->heap[0]];
-
+		iter_sub* s = &it->subs[it->heap[0]];
 		uint32_t pinned = s->leaf;
 		uint8_t* lb = page_pin(db, pinned);
-		if (!lb)
+		uint32_t records;
+		uint32_t next;
+		bool settled = false;
+		if (lb == NULL)
 		{
-			s->leaf = CANDLEDB_INVALID_PAGE;
-			heap_pop(it);
-			continue;
-		}
-		LeafHeader* lh = (LeafHeader*)lb;
-		uint32_t rc = lh->record_count;
-		uint32_t nx = lh->next_leaf;
-
-		if (!chunk_append(it, s->symbol, lb, s->slot))
-		{
-			page_unpin(db, pinned);
 			break;
 		}
-		count++;
-		s->slot++;
-
-		/* Staying inside the same leaf is the common case and needs no
-		 * second pin. */
-		bool settled = false;
-		if (s->slot < rc)
+		records = leaf_count(lb);
+		next = ((const leaf_header*)lb)->next_leaf;
+		if (!chunk_append(it, s->symbol, lb, pinned, s->slot))
+		{
+			page_unpin(db, pinned);
+			it->heap_len = 0;
+			break;
+		}
+		count += 1;
+		s->slot += 1;
+		/* Staying in the same leaf is the common case, and needs no second pin. */
+		if (s->slot < records)
 		{
 			uint64_t kt;
 			uint32_t ks;
 			leaf_key_at(lb, s->slot, &kt, &ks);
-			if (kt > it->time_hi) s->leaf = CANDLEDB_INVALID_PAGE;
+			if (kt > it->time_hi)
+			{
+				s->leaf = CDB_INVALID_PAGE;
+			}
 			else
 			{
 				s->key_time = kt;
@@ -3975,37 +4818,52 @@ static bool iter_fill_multi(CandleDB_Iter* it)
 			settled = true;
 		}
 		page_unpin(db, pinned);
-
 		if (!settled)
 		{
-			s->leaf = nx;
+			if (!chain_step(db, &s->hops, next))
+			{
+				break;
+			}
+			s->leaf = next;
 			s->slot = 0;
-			sub_settle(it, s);
+			if (!sub_settle(it, s))
+			{
+				break;
+			}
 		}
-
-		if (s->leaf == CANDLEDB_INVALID_PAGE) heap_pop(it);
-		else heap_sift_down(it, 0);
+		if (s->leaf == CDB_INVALID_PAGE)
+		{
+			heap_pop(it);
+		}
+		else
+		{
+			heap_sift_down(it, 0);
+		}
 	}
-
-	if (it->heap_len == 0) it->exhausted = true;
+	if (it->heap_len == 0)
+	{
+		it->exhausted = true;
+	}
 	return it->buf_len > 0;
 }
 
-static bool iter_fill_any(CandleDB_Iter* it)
+static bool iter_fill_any(cdb_iter* it)
 {
-	if (it->multi) return iter_fill_multi(it);
-	if (it->reverse) return iter_fill_rev(it);
-	return iter_fill(it);
+	if (it->multi)
+	{
+		return iter_fill_multi(it);
+	}
+	return it->reverse ? iter_fill_rev(it) : iter_fill(it);
 }
 
-/* Step one key past the last one emitted, in the iterator's direction.
- * Returns false when the key space is exhausted at that end. */
-static bool iter_resume_key(const CandleDB_Iter* it, uint64_t* t, uint32_t* s)
+/* One key past the last one given, in the iterator's direction; false when the key space ends there. A walk that has
+   given nothing resumes at its anchor. */
+static bool iter_resume_key(const cdb_iter* it, uint64_t* t, uint32_t* s)
 {
 	if (!it->started)
 	{
-		*t = it->reverse ? it->time_hi : it->time_lo;
-		*s = it->reverse ? UINT32_MAX : 0;
+		*t = it->anchor_time;
+		*s = it->anchor_seq;
 		return true;
 	}
 	*t = it->last_time;
@@ -4014,60 +4872,72 @@ static bool iter_resume_key(const CandleDB_Iter* it, uint64_t* t, uint32_t* s)
 	{
 		if (*s == 0)
 		{
-			if (*t == 0) return false;
-			(*t)--;
+			if (*t == 0)
+			{
+				return false;
+			}
+			*t -= 1;
 			*s = UINT32_MAX;
 		}
-		else (*s)--;
+		else
+		{
+			*s -= 1;
+		}
+	}
+	else if (*s == UINT32_MAX)
+	{
+		if (*t == UINT64_MAX)
+		{
+			return false;
+		}
+		*t += 1;
+		*s = 0;
 	}
 	else
 	{
-		if (*s == UINT32_MAX)
-		{
-			if (*t == UINT64_MAX) return false;
-			(*t)++;
-			*s = 0;
-		}
-		else (*s)++;
+		*s += 1;
 	}
 	return true;
 }
 
-static bool iter_refill(CandleDB_Iter* it)
+static bool iter_refill(cdb_iter* it)
 {
-	if (it->exhausted) return false;
-	CandleDB* db = it->db;
+	cdb_db* db = it->db;
 	uint64_t gen = db->err_gen;
+	uint64_t txn;
+	bool got;
+	dd_status s;
+	if (it->exhausted)
+	{
+		return false;
+	}
 	if (!it->nonblocking)
 	{
-		bool got = iter_fill_any(it);
+		got = iter_fill_any(it);
 		iter_note(it, gen);
 		return got;
 	}
-
-	if (file_lock(db, false) != CANDLEDB_OK)
+	s = read_begin(db);
+	if (s != DD_OK)
 	{
-		iter_fail(it, CANDLEDB_ERROR);
+		iter_fail(it, s);
 		return false;
 	}
-	CandleDB_Status ms = db_refresh_meta(db);
-	if (ms != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		iter_fail(it, ms);
-		return false;
-	}
-
-	uint64_t txn = db->meta_buf[db->active_meta].txn_id;
+	txn = meta_active(db)->txn_id;
 	if (txn != it->seen_txn)
 	{
-		/* Leaves may have split, merged away or moved; re-descend from
-		 * just past the last key handed to the caller. */
+		/* Leaves may have split, gone or moved: descend again from just past the last key given. */
 		it->seen_txn = txn;
 		if (it->multi)
 		{
-			if (it->started) multi_reposition(it, it->last_time, it->last_seq, true, it->last_symbol);
-			else multi_reposition(it, it->time_lo, 0, false, 0);
+			if (it->started)
+			{
+				multi_reposition(it, it->last_time, it->last_seq, true, it->last_symbol, it->last_copies);
+			}
+			else
+			{
+				multi_reposition(it, it->time_lo, 0, false, 0, 0);
+			}
 		}
 		else
 		{
@@ -4079,548 +4949,920 @@ static bool iter_refill(CandleDB_Iter* it)
 				it->exhausted = true;
 				return false;
 			}
-			if (it->reverse) iter_position_rev(it, rt, rs);
-			else iter_position(it, rt, rs);
+			if (it->reverse)
+			{
+				iter_position_rev(it, rt, rs);
+			}
+			else
+			{
+				iter_position(it, rt, rs);
+			}
 		}
 	}
-
-	bool got = iter_fill_any(it);
+	got = db->err_gen == gen && iter_fill_any(it);
 	file_unlock(db);
 	iter_note(it, gen);
 	return got;
 }
 
-/* A scan constructor has only NULL to fail with, so every refusal records
- * its cause for candledb_last_error; lock and meta failures record their
- * own. */
-static CandleDB_Iter* scan_refused(CandleDB* db, CandleDB_Status st, const char* msg)
+/* Refuses a scan, recording why for the caller and cdb_db_last_error. */
+static dd_status scan_refused(cdb_db* db, const char* why)
 {
-	set_err(db, st, 0, CANDLEDB_INVALID_PAGE, msg);
-	return NULL;
+	return note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0, why);
 }
 
-CandleDB_Iter* candledb_scan_ex(CandleDB* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi, uint32_t flags)
+static dd_status iter_start(dd_slice_u8 block, cdb_db* db, const cdb_scan* scan, cdb_iter** out)
 {
-	if (!db) return NULL;
-	if (time_hi < time_lo) return scan_refused(db, CANDLEDB_INVAL, "scan range is reversed (time_lo > time_hi)");
-	CandleDB_Iter* it = (CandleDB_Iter*)calloc(1, sizeof(CandleDB_Iter));
-	if (!it) return scan_refused(db, CANDLEDB_ERROR, "iterator allocation failed");
-	it->db = db;
-	it->symbol = symbol;
-	it->time_lo = time_lo;
-	it->time_hi = time_hi;
-	it->cur_leaf = CANDLEDB_INVALID_PAGE;
-	it->nonblocking = (flags & CANDLEDB_SCAN_NONBLOCKING) != 0;
-	it->reverse = (flags & CANDLEDB_SCAN_REVERSE) != 0;
-
-	if (file_lock(db, false) != CANDLEDB_OK)
+	iter_plan plan;
+	cdb_iter* it;
+	uint64_t gen;
+	uint32_t i;
+	dd_status s;
+	bool merge = (scan->flags & CDB_SCAN_MERGE) != 0;
+	if (scan->time_hi < scan->time_lo)
 	{
-		free(it);
-		return NULL;
+		return scan_refused(db, "the scan's range is reversed (time_lo > time_hi)");
 	}
-	if (db_refresh_meta(db) != CANDLEDB_OK)
+	if (scan->symbols.p == NULL && scan->symbols.len != 0)
 	{
-		file_unlock(db);
-		free(it);
-		return NULL;
+		return scan_refused(db, "the scan's symbol list is null");
 	}
-
-	it->seen_txn = db->meta_buf[db->active_meta].txn_id;
-	uint64_t gen = db->err_gen;
-	if (it->reverse) iter_position_rev(it, time_hi, UINT32_MAX);
-	else iter_position(it, time_lo, 0);
-	if (it->cur_leaf == CANDLEDB_INVALID_PAGE) it->exhausted = true;
-	iter_note(it, gen);
-
-	if (it->nonblocking) file_unlock(db);
-	else it->locked = true;
-	return it;
-}
-
-CandleDB_Iter* candledb_scan(CandleDB* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi)
-{
-	return candledb_scan_ex(db, symbol, time_lo, time_hi, 0);
-}
-
-CandleDB_Iter* candledb_scan_multi(CandleDB* db, const uint64_t* symbols, size_t count, uint64_t time_lo,
-                                   uint64_t time_hi, uint32_t flags)
-{
-	if (!db) return NULL;
-	if (time_hi < time_lo) return scan_refused(db, CANDLEDB_INVAL, "scan range is reversed (time_lo > time_hi)");
-	if (count && !symbols) return scan_refused(db, CANDLEDB_INVAL, "symbol list is NULL");
-	if (count > UINT32_MAX) return scan_refused(db, CANDLEDB_INVAL, "too many symbols for one scan");
-
-	CandleDB_Iter* it = (CandleDB_Iter*)calloc(1, sizeof(CandleDB_Iter));
-	if (!it) return scan_refused(db, CANDLEDB_ERROR, "iterator allocation failed");
-	it->db = db;
-	it->time_lo = time_lo;
-	it->time_hi = time_hi;
-	it->cur_leaf = CANDLEDB_INVALID_PAGE;
-	it->multi = true;
-	it->nonblocking = (flags & CANDLEDB_SCAN_NONBLOCKING) != 0;
-	it->sub_count = (uint32_t)count;
-
-	if (count)
+	if (!merge && scan->symbols.len != 1)
 	{
-		it->subs = (IterSub*)calloc(count, sizeof(IterSub));
-		it->heap = (uint32_t*)calloc(count, sizeof(uint32_t));
-		if (!it->subs || !it->heap)
+		return scan_refused(db, "a scan without CDB_SCAN_MERGE lists one symbol");
+	}
+	if (merge && (scan->flags & CDB_SCAN_REVERSE) != 0)
+	{
+		return scan_refused(db, "a merged scan cannot run in reverse");
+	}
+	if (scan->symbols.len > UINT32_MAX)
+	{
+		return scan_refused(db, "too many symbols for one scan");
+	}
+	if (!iter_layout(scan, &plan))
+	{
+		return note(db, DD_TOO_LARGE, CDB_INVALID_PAGE, 0, "the scan is larger than a block can hold");
+	}
+	if (block.p == NULL || block.len < plan.size || ((uintptr_t)block.p & 7u) != 0)
+	{
+		return note(db, DD_TOO_SMALL, CDB_INVALID_PAGE, 0, "the block is smaller than cdb_iter_size, or not aligned");
+	}
+	it = (cdb_iter*)(void*)block.p;
+	memset(it, 0, sizeof *it);
+	it->size = plan.size;
+	it->db = db;
+	it->time_lo = scan->time_lo;
+	it->time_hi = scan->time_hi;
+	it->buf = block.p + plan.buf_off;
+	it->subs = (iter_sub*)(void*)(block.p + plan.subs_off);
+	it->heap = (uint32_t*)(void*)(block.p + plan.heap_off);
+	it->cur_leaf = CDB_INVALID_PAGE;
+	it->nonblocking = (scan->flags & CDB_SCAN_NONBLOCKING) != 0;
+	it->reverse = (scan->flags & CDB_SCAN_REVERSE) != 0;
+	it->multi = merge;
+	it->anchor_time = it->reverse ? scan->time_hi : scan->time_lo;
+	it->anchor_seq = it->reverse ? UINT32_MAX : 0;
+	it->status.page = CDB_INVALID_PAGE;
+	if (merge)
+	{
+		it->sub_count = (uint32_t)scan->symbols.len;
+		for (i = 0; i < it->sub_count; ++i)
 		{
-			free(it->subs);
-			free(it->heap);
-			free(it);
-			return scan_refused(db, CANDLEDB_ERROR, "iterator allocation failed");
+			memset(&it->subs[i], 0, sizeof it->subs[i]);
+			it->subs[i].symbol = scan->symbols.p[i];
+			it->subs[i].leaf = CDB_INVALID_PAGE;
 		}
-		for (size_t i = 0; i < count; i++)
+		it->exhausted = it->sub_count == 0;
+	}
+	else
+	{
+		it->symbol = scan->symbols.p[0];
+	}
+	s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	it->seen_txn = meta_active(db)->txn_id;
+	gen = db->err_gen;
+	if (merge)
+	{
+		if (it->sub_count != 0)
 		{
-			it->subs[i].symbol = symbols[i];
-			it->subs[i].leaf = CANDLEDB_INVALID_PAGE;
+			multi_reposition(it, it->time_lo, 0, false, 0, 0);
+			it->exhausted = it->heap_len == 0;
 		}
 	}
 	else
 	{
-		it->exhausted = true;
+		if (it->reverse)
+		{
+			iter_position_rev(it, it->time_hi, UINT32_MAX);
+		}
+		else
+		{
+			iter_position(it, it->time_lo, 0);
+		}
+		it->exhausted = it->cur_leaf == CDB_INVALID_PAGE;
 	}
-
-	if (file_lock(db, false) != CANDLEDB_OK)
-	{
-		free(it->subs);
-		free(it->heap);
-		free(it);
-		return NULL;
-	}
-	if (db_refresh_meta(db) != CANDLEDB_OK)
+	iter_note(it, gen);
+	if (it->nonblocking)
 	{
 		file_unlock(db);
-		free(it->subs);
-		free(it->heap);
-		free(it);
-		return NULL;
 	}
-
-	it->seen_txn = db->meta_buf[db->active_meta].txn_id;
-	if (count)
+	else
 	{
-		uint64_t gen = db->err_gen;
-		multi_reposition(it, time_lo, 0, false, 0);
-		if (it->heap_len == 0) it->exhausted = true;
-		iter_note(it, gen);
+		it->locked = true;
 	}
-
-	if (it->nonblocking) file_unlock(db);
-	else it->locked = true;
-	return it;
+	*out = it;
+	return DD_OK;
 }
 
-/* Decode the record at buf_pos without consuming it. */
-static const uint8_t* iter_peek(CandleDB_Iter* it, uint64_t* sym, uint64_t* t, uint32_t* seq, uint32_t* len)
+dd_status cdb_iter_init(dd_slice_u8 block, cdb_db* db, const cdb_scan* scan, cdb_iter** out, dd_error* error)
+{
+	if (db == NULL || scan == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a scan needs a store, a scan and an output");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = iter_start(block, db, scan, out);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+dd_status cdb_iter_create(cdb_db* db, const cdb_scan* scan, const dd_allocator* alloc, cdb_iter** out, dd_error* error)
+{
+	size_t size;
+	uint8_t* p;
+	dd_status s;
+	if (db == NULL || scan == NULL || alloc == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a scan needs a store, a scan, an allocator and an output");
+	}
+	size = cdb_iter_size(scan);
+	if (size == 0)
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = note(db, DD_TOO_LARGE, CDB_INVALID_PAGE, 0, "the scan is too large");
+		return finish(db, gen_before, result, error);
+	}
+	p = (uint8_t*)dd_alloc(alloc, size);
+	if (p == NULL)
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = note(db, DD_NO_MEMORY, CDB_INVALID_PAGE, 0, "the allocator refused the iterator's block");
+		return finish(db, gen_before, result, error);
+	}
+	s = cdb_iter_init(dd_slice_u8_make(p, size), db, scan, out, error);
+	if (s != DD_OK)
+	{
+		dd_free(alloc, p, size);
+	}
+	return s;
+}
+
+/* The record at buf_pos, not consumed. */
+static void iter_peek(const cdb_iter* it, cdb_record* out, size_t* advance)
 {
 	const uint8_t* p = it->buf + it->buf_pos;
-	memcpy(sym, p, 8);
-	memcpy(t, p + 8, 8);
-	memcpy(seq, p + 16, 4);
-	memcpy(len, p + 20, 4);
-	return p + CDB_ITER_REC_HDR;
+	uint32_t len = get_u32(p + 20);
+	out->symbol = get_u64(p);
+	out->time = get_u64(p + 8);
+	out->seq = get_u32(p + 16);
+	out->value = dd_view_u8_make(p + ITER_REC_HDR, len);
+	*advance = ITER_REC_HDR + (size_t)len;
 }
 
-bool candledb_iter_next(CandleDB_Iter* it, uint64_t* time_out, const void** value_out, size_t* len_out)
+static void iter_took(cdb_iter* it, const cdb_record* r, size_t advance)
 {
-	return candledb_iter_next_seq(it, time_out, NULL, value_out, len_out);
-}
-
-bool candledb_iter_next_seq(CandleDB_Iter* it, uint64_t* time_out, uint32_t* seq_out, const void** value_out,
-                            size_t* len_out)
-{
-	return candledb_iter_next_multi(it, NULL, time_out, seq_out, value_out, len_out);
-}
-
-bool candledb_iter_next_multi(CandleDB_Iter* it, uint64_t* symbol_out, uint64_t* time_out, uint32_t* seq_out,
-                              const void** value_out, size_t* len_out)
-{
-	if (!it) return false;
-	if (it->buf_pos >= it->buf_len && !iter_refill(it)) return false;
-
-	uint64_t sym, t;
-	uint32_t sq, vl;
-	const uint8_t* val = iter_peek(it, &sym, &t, &sq, &vl);
-
-	if (symbol_out) *symbol_out = sym;
-	if (time_out) *time_out = t;
-	if (seq_out) *seq_out = sq;
-	if (value_out) *value_out = val;
-	if (len_out) *len_out = vl;
-
-	it->buf_pos += CDB_ITER_REC_HDR + vl;
-	it->last_time = t;
-	it->last_seq = sq;
-	it->last_symbol = sym;
+	it->buf_pos += advance;
+	if (it->started && r->time == it->last_time && r->seq == it->last_seq && r->symbol == it->last_symbol)
+	{
+		it->last_copies += 1;
+	}
+	else
+	{
+		it->last_copies = 1;
+	}
+	it->last_time = r->time;
+	it->last_seq = r->seq;
+	it->last_symbol = r->symbol;
 	it->started = true;
+}
+
+bool cdb_iter_next(cdb_iter* it, cdb_record* out)
+{
+	cdb_record r;
+	size_t advance = 0;
+	if (it == NULL || out == NULL)
+	{
+		return false;
+	}
+	if (it->buf_pos >= it->buf_len && !iter_refill(it))
+	{
+		return false;
+	}
+	iter_peek(it, &r, &advance);
+	iter_took(it, &r, advance);
+	*out = r;
 	return true;
 }
 
-size_t candledb_iter_next_batch(CandleDB_Iter* it, CandleDB_Rec* out, size_t max)
+size_t cdb_iter_next_batch(cdb_iter* it, cdb_record_slice out)
 {
-	if (!it || !out || max == 0) return 0;
-	if (it->buf_pos >= it->buf_len && !iter_refill(it)) return 0;
-
 	size_t n = 0;
-	while (n < max && it->buf_pos < it->buf_len)
+	if (it == NULL || out.p == NULL || out.len == 0)
 	{
-		uint64_t sym, t;
-		uint32_t sq, vl;
-		const uint8_t* val = iter_peek(it, &sym, &t, &sq, &vl);
-		out[n].symbol = sym;
-		out[n].time = t;
-		out[n].seq = sq;
-		out[n].len = vl;
-		out[n].value = val;
-
-		it->buf_pos += CDB_ITER_REC_HDR + vl;
-		it->last_time = t;
-		it->last_seq = sq;
-		it->last_symbol = sym;
-		n++;
+		return 0;
 	}
-	it->started = true;
+	if (it->buf_pos >= it->buf_len && !iter_refill(it))
+	{
+		return 0;
+	}
+	while (n < out.len && it->buf_pos < it->buf_len)
+	{
+		size_t advance = 0;
+		iter_peek(it, &out.p[n], &advance);
+		iter_took(it, &out.p[n], advance);
+		n += 1;
+	}
 	return n;
 }
 
-void candledb_iter_close(CandleDB_Iter* it)
+static dd_status iter_seek(cdb_iter* it, uint64_t time, uint32_t seq)
 {
-	if (!it) return;
-	if (it->locked) file_unlock(it->db);
-	free(it->subs);
-	free(it->heap);
-	free(it->buf);
-	free(it);
-}
-
-CandleDB_Status candledb_iter_status(const CandleDB_Iter* it)
-{
-	return it ? it->status : CANDLEDB_INVAL;
-}
-
-CandleDB_Status candledb_iter_seek(CandleDB_Iter* it, uint64_t time, uint32_t seq)
-{
-	if (!it) return CANDLEDB_INVAL;
-	if (it->multi) return CANDLEDB_INVAL;
-
-	CandleDB* db = it->db;
-	bool need_lock = it->nonblocking;
-	if (need_lock)
+	cdb_db* db = it->db;
+	uint64_t gen;
+	if (it->multi)
 	{
-		if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-		if (db_refresh_meta(db) != CANDLEDB_OK)
-		{
-			file_unlock(db);
-			return CANDLEDB_ERROR;
-		}
-		it->seen_txn = db->meta_buf[db->active_meta].txn_id;
+		return note(db, DD_INVALID_ARGUMENT, CDB_INVALID_PAGE, 0, "a merged scan cannot seek");
 	}
-
+	if (it->nonblocking)
+	{
+		dd_status s = read_begin(db);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		it->seen_txn = meta_active(db)->txn_id;
+	}
 	it->buf_len = 0;
 	it->buf_pos = 0;
 	it->started = false;
 	it->exhausted = false;
-	it->status = CANDLEDB_OK;
-	uint64_t gen = db->err_gen;
-	if (it->reverse) iter_position_rev(it, time, seq);
-	else iter_position(it, time, seq);
-	if (it->cur_leaf == CANDLEDB_INVALID_PAGE) it->exhausted = true;
+	it->anchor_time = time;
+	it->anchor_seq = seq;
+	it->status.page = CDB_INVALID_PAGE;
+	gen = db->err_gen;
+	if (it->reverse)
+	{
+		iter_position_rev(it, time, seq);
+	}
+	else
+	{
+		iter_position(it, time, seq);
+	}
+	it->exhausted = it->cur_leaf == CDB_INVALID_PAGE;
 	iter_note(it, gen);
-
-	if (need_lock) file_unlock(db);
-	return it->status;
+	if (it->nonblocking)
+	{
+		file_unlock(db);
+	}
+	return it->status.error.status;
 }
 
-/*============================================================================
- * Public API: metadata queries
- *============================================================================*/
-
-static CandleDB_Status read_root_field(CandleDB* db, uint64_t symbol, size_t field_offset, uint64_t* out)
+dd_status cdb_iter_seek(cdb_iter* it, uint64_t time, uint32_t seq, dd_error* error)
 {
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
+	if (it == NULL)
 	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
+		return fail_text(error, DD_INVALID_ARGUMENT, "no iterator");
 	}
-	uint32_t root_pg;
-	CandleDB_Status st = symdir_lookup(db, symbol, &root_pg, false);
-	if (st != CANDLEDB_OK)
 	{
-		file_unlock(db);
-		return st;
+		uint64_t gen_before = it->db->err_gen;
+		dd_status result = iter_seek(it, time, seq);
+		return finish(it->db, gen_before, result, error);
 	}
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-	*out = *(uint64_t*)(rb + field_offset);
-	page_unpin(db, root_pg);
-	file_unlock(db);
-	return CANDLEDB_OK;
 }
 
-CandleDB_Status candledb_max_time(CandleDB* db, uint64_t symbol, uint64_t* out)
+dd_status cdb_iter_status(const cdb_iter* it, cdb_diagnostic* out)
 {
-	if (!db || !out) return CANDLEDB_INVAL;
-	*out = 0;
-	CandleDB_Status st = read_root_field(db, symbol, offsetof(SymbolRootPage, max_time), out);
-	if (st == CANDLEDB_OK && *out == 0)
+	if (it == NULL)
 	{
-		/* check record_count to disambiguate empty */
-		uint64_t cnt = 0;
-		if (read_root_field(db, symbol, offsetof(SymbolRootPage, record_count), &cnt) == CANDLEDB_OK && cnt == 0)
+		if (out != NULL)
 		{
-			*out = 0;
-			return CANDLEDB_NOT_FOUND;
+			memset(out, 0, sizeof *out);
+			out->page = CDB_INVALID_PAGE;
+			(void)fail_text(&out->error, DD_INVALID_ARGUMENT, "no iterator");
+		}
+		return DD_INVALID_ARGUMENT;
+	}
+	if (out != NULL)
+	{
+		*out = it->status;
+	}
+	return it->status.error.status;
+}
+
+void cdb_iter_close(cdb_iter* it)
+{
+	if (it == NULL)
+	{
+		return;
+	}
+	if (it->locked)
+	{
+		file_unlock(it->db);
+		it->locked = false;
+	}
+}
+
+void cdb_iter_destroy(cdb_iter* it, const dd_allocator* alloc)
+{
+	if (it == NULL)
+	{
+		return;
+	}
+	cdb_iter_close(it);
+	dd_free(alloc, it, it->size);
+}
+
+/* ---- Polling ------------------------------------------------------------------------------------------------ */
+
+/* A copy of the header of symbol's root page. The caller holds the shared lock. */
+static dd_status read_root(cdb_db* db, uint64_t symbol, root_page* out)
+{
+	uint32_t root_pg = 0;
+	uint8_t* rb;
+	dd_status s = symdir_lookup(db, symbol, &root_pg, false);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		return pin_failure(db);
+	}
+	memcpy(out, rb, sizeof *out);
+	page_unpin(db, root_pg);
+	return DD_OK;
+}
+
+static dd_status root_of(cdb_db* db, uint64_t symbol, root_page* out)
+{
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = read_root(db, symbol, out);
+	file_unlock(db);
+	return s;
+}
+
+dd_status cdb_max_time(cdb_db* db, uint64_t symbol, uint64_t* out, dd_error* error)
+{
+	root_page root;
+	uint64_t gen;
+	dd_status s;
+	if (db == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a query needs a store and an output");
+	}
+	gen = db->err_gen;
+	*out = 0;
+	s = root_of(db, symbol, &root);
+	if (s == DD_OK && root.record_count == 0)
+	{
+		s = DD_NOT_FOUND;
+	}
+	if (s == DD_OK)
+	{
+		*out = root.max_time;
+	}
+	return finish(db, gen, s, error);
+}
+
+dd_status cdb_min_time(cdb_db* db, uint64_t symbol, uint64_t* out, dd_error* error)
+{
+	root_page root;
+	uint64_t gen;
+	dd_status s;
+	if (db == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a query needs a store and an output");
+	}
+	gen = db->err_gen;
+	*out = 0;
+	s = root_of(db, symbol, &root);
+	if (s == DD_OK && root.record_count == 0)
+	{
+		s = DD_NOT_FOUND;
+	}
+	if (s == DD_OK)
+	{
+		*out = root.min_time;
+	}
+	return finish(db, gen, s, error);
+}
+
+dd_status cdb_count(cdb_db* db, uint64_t symbol, uint64_t* out, dd_error* error)
+{
+	root_page root;
+	uint64_t gen;
+	dd_status s;
+	if (db == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a query needs a store and an output");
+	}
+	gen = db->err_gen;
+	*out = 0;
+	s = root_of(db, symbol, &root);
+	if (s == DD_NOT_FOUND)
+	{
+		return DD_OK;
+	}
+	if (s == DD_OK)
+	{
+		*out = root.record_count;
+	}
+	return finish(db, gen, s, error);
+}
+
+dd_status cdb_symbol_info_get(cdb_db* db, uint64_t symbol, cdb_symbol_info* out, dd_error* error)
+{
+	root_page root;
+	uint64_t gen;
+	dd_status s;
+	if (db == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a query needs a store and an output");
+	}
+	gen = db->err_gen;
+	memset(out, 0, sizeof *out);
+	s = root_of(db, symbol, &root);
+	if (s == DD_OK)
+	{
+		out->record_count = root.record_count;
+		out->leaf_count = root.leaf_count;
+		out->record_size = root.record_size;
+		if (root.record_count != 0)
+		{
+			out->min_time = root.min_time;
+			out->max_time = root.max_time;
 		}
 	}
-	if (st != CANDLEDB_OK) *out = 0;
-	return st;
+	return finish(db, gen, s, error);
 }
 
-CandleDB_Status candledb_min_time(CandleDB* db, uint64_t symbol, uint64_t* out)
+static dd_status max_times(cdb_db* db, dd_view_u64 symbols, dd_slice_u64 times)
 {
-	if (!db || !out) return CANDLEDB_INVAL;
-	*out = 0;
-	CandleDB_Status st = read_root_field(db, symbol, offsetof(SymbolRootPage, min_time), out);
-	if (st == CANDLEDB_OK && *out == UINT64_MAX)
+	size_t i;
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
 	{
-		*out = 0;
-		return CANDLEDB_NOT_FOUND;
+		return s;
 	}
-	if (st != CANDLEDB_OK) *out = 0;
-	return st;
-}
-
-CandleDB_Status candledb_count(CandleDB* db, uint64_t symbol, uint64_t* out)
-{
-	if (!db || !out) return CANDLEDB_INVAL;
-	*out = 0;
-	CandleDB_Status st = read_root_field(db, symbol, offsetof(SymbolRootPage, record_count), out);
-	if (st == CANDLEDB_NOT_FOUND)
+	for (i = 0; i < symbols.len; ++i)
 	{
-		*out = 0;
-		return CANDLEDB_OK;
-	}
-	if (st != CANDLEDB_OK) *out = 0;
-	return st;
-}
-
-CandleDB_Status candledb_symbol_info(CandleDB* db, uint64_t symbol, CandleDB_SymbolInfo* out)
-{
-	if (!db || !out) return CANDLEDB_INVAL;
-	memset(out, 0, sizeof(*out));
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint32_t root_pg;
-	CandleDB_Status st = symdir_lookup(db, symbol, &root_pg, false);
-	if (st != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return st;
-	}
-
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-	const SymbolRootPage* root = (const SymbolRootPage*)rb;
-	out->record_count = root->record_count;
-	out->leaf_count = root->leaf_count;
-	out->record_size = root->record_size;
-	if (root->record_count)
-	{
-		out->min_time = root->min_time;
-		out->max_time = root->max_time;
-	}
-	page_unpin(db, root_pg);
-	file_unlock(db);
-	return CANDLEDB_OK;
-}
-
-CandleDB_Status candledb_max_times(CandleDB* db, const uint64_t* symbols, uint64_t* times_out, size_t count)
-{
-	if (!db || (count && (!symbols || !times_out))) return CANDLEDB_INVAL;
-	if (count == 0) return CANDLEDB_OK;
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	for (size_t i = 0; i < count; i++)
-	{
-		times_out[i] = 0;
-		uint32_t root_pg;
-		if (symdir_lookup(db, symbols[i], &root_pg, false) != CANDLEDB_OK) continue;
-		uint8_t* rb = page_pin(db, root_pg);
-		if (!rb)
+		root_page root;
+		times.p[i] = 0;
+		s = read_root(db, symbols.p[i], &root);
+		if (s == DD_NOT_FOUND)
 		{
-			file_unlock(db);
-			return CANDLEDB_ERROR;
+			s = DD_OK;
+			continue;
 		}
-		const SymbolRootPage* root = (const SymbolRootPage*)rb;
-		if (root->record_count) times_out[i] = root->max_time;
-		page_unpin(db, root_pg);
+		if (s != DD_OK)
+		{
+			break;
+		}
+		if (root.record_count != 0)
+		{
+			times.p[i] = root.max_time;
+		}
 	}
 	file_unlock(db);
-	return CANDLEDB_OK;
+	return s;
 }
 
-CandleDB_Status candledb_txn_id(CandleDB* db, uint64_t* out)
+dd_status cdb_max_times(cdb_db* db, dd_view_u64 symbols, dd_slice_u64 times, dd_error* error)
 {
-	if (!db || !out) return CANDLEDB_INVAL;
+	if (db == NULL || times.len < symbols.len || (symbols.p == NULL && symbols.len != 0) ||
+	    (times.p == NULL && times.len != 0))
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a watchlist query needs a store and a time for each symbol");
+	}
+	if (symbols.len == 0)
+	{
+		return DD_OK;
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = max_times(db, symbols, times);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+static dd_status txn_id(cdb_db* db, uint64_t* out)
+{
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	*out = meta_active(db)->txn_id;
+	file_unlock(db);
+	return DD_OK;
+}
+
+dd_status cdb_txn_id(cdb_db* db, uint64_t* out, dd_error* error)
+{
+	if (db == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a query needs a store and an output");
+	}
 	*out = 0;
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
 	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
+		uint64_t gen_before = db->err_gen;
+		dd_status result = txn_id(db, out);
+		return finish(db, gen_before, result, error);
 	}
-	*out = db->meta_buf[db->active_meta].txn_id;
-	file_unlock(db);
-	return CANDLEDB_OK;
 }
 
-CandleDB_Status candledb_list_symbols(CandleDB* db, uint64_t* out, size_t cap, size_t* count_out)
+/* Counts the symbols in the directory into *count, writing them to out while it has room. The caller holds the
+   shared lock. */
+static dd_status symbols_walk(cdb_db* db, dd_slice_u64 out, size_t* count)
 {
-	if (!db || !count_out || (cap && !out)) return CANDLEDB_INVAL;
-	*count_out = 0;
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint32_t per_pg = SYMDIR_SLOTS_PER_PAGE;
 	size_t found = 0;
-	for (uint32_t pg = CANDLEDB_SYMDIR_START; pg < CANDLEDB_SYMDIR_START + CANDLEDB_SYMDIR_PAGES; pg++)
+	uint32_t pg;
+	for (pg = CDB_SYMDIR_START; pg < (uint32_t)(CDB_SYMDIR_START + CDB_SYMDIR_PAGES); ++pg)
 	{
-		uint8_t* bytes = page_pin(db, pg);
-		if (!bytes)
+		uint8_t* bytes = symdir_pin(db, pg);
+		const symdir_slot* slots;
+		uint32_t i;
+		if (bytes == NULL)
 		{
-			file_unlock(db);
-			return CANDLEDB_ERROR;
+			return pin_failure(db);
 		}
-		const SymDirSlot* slots = (const SymDirSlot*)bytes;
-		for (uint32_t i = 0; i < per_pg; i++)
+		slots = (const symdir_slot*)bytes;
+		for (i = 0; i < (uint32_t)SYMDIR_SLOTS_PER_PAGE; ++i)
 		{
-			if (!symdir_slot_live(&slots[i])) continue;
-			if (found < cap) out[found] = slots[i].symbol;
-			found++;
+			if (!symdir_slot_live(&slots[i]))
+			{
+				continue;
+			}
+			if (found < out.len)
+			{
+				out.p[found] = slots[i].symbol;
+			}
+			found += 1;
 		}
 		page_unpin(db, pg);
 	}
+	*count = found;
+	return DD_OK;
+}
+
+static dd_status list_symbols(cdb_db* db, dd_slice_u64 out, size_t* count)
+{
+	dd_slice_u64 none = {NULL, 0};
+	size_t total = 0;
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = symbols_walk(db, none, &total);
+	if (s == DD_OK && out.len != 0)
+	{
+		s = total > out.len ? DD_TOO_SMALL : symbols_walk(db, out, &total);
+	}
 	file_unlock(db);
-	*count_out = found;
-	return CANDLEDB_OK;
+	if (s == DD_OK || s == DD_TOO_SMALL)
+	{
+		*count = total;
+	}
+	return s;
 }
 
-/*============================================================================
- * Public API: truncate_before
- *============================================================================*/
-
-/* Remove records with time < cutoff from `leaf`. Updates header. Returns
- * the number of records removed. */
-static uint32_t leaf_drop_below(CandleDB* db, uint8_t* page, uint64_t cutoff)
+dd_status cdb_list_symbols(cdb_db* db, dd_slice_u64 out, size_t* count, dd_error* error)
 {
-	LeafHeader* h = (LeafHeader*)page;
-	if (h->record_count == 0 || h->min_time >= cutoff) return 0;
-	bool exact;
-	uint32_t cut_idx = leaf_find(page, cutoff, 0, &exact);
-	if (cut_idx == 0) return 0;
-	uint32_t removed = cut_idx;
-	leaf_drop_front(page, cut_idx);
-	leaf_refresh_bounds(page);
-	if (h->record_count) (void)leaf_compact(db, page);
-	return removed;
+	if (db == NULL || count == NULL || (out.p == NULL && out.len != 0))
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a listing needs a store and a count");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = list_symbols(db, out, count);
+		return finish(db, gen_before, result, error);
+	}
 }
 
-CandleDB_Status candledb_truncate_before(CandleDB* db, uint64_t symbol, uint64_t cutoff)
+static dd_status wait_for_txn(cdb_db* db, uint64_t last_seen, uint32_t timeout_ms, uint64_t* out)
 {
-	if (!db) return CANDLEDB_INVAL;
-	if (db->readonly) return CANDLEDB_ERROR;
-
-	if (file_lock(db, true) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
+	uint64_t waited = 0;
+	uint32_t backoff = 1;
+	for (;;)
 	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint32_t root_pg;
-	CandleDB_Status st = symdir_lookup(db, symbol, &root_pg, false);
-	if (st == CANDLEDB_NOT_FOUND)
-	{
-		file_unlock(db);
-		return CANDLEDB_OK;
-	}
-	if (st != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return st;
-	}
-
-	if (txn_begin(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint64_t removed_total = 0;
-
-	/* Walk leaf chain, freeing entire leaves whose max_time < cutoff.
-	 * The first leaf that survives may need partial truncation. */
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb) goto fail;
-	SymbolRootPage* root = (SymbolRootPage*)rb;
-	uint32_t leaf_pg = root->first_leaf;
-	page_unpin(db, root_pg);
-
-	uint32_t new_first = CANDLEDB_INVALID_PAGE;
-
-	while (leaf_pg != CANDLEDB_INVALID_PAGE)
-	{
-		uint8_t* lb = page_pin(db, leaf_pg);
-		if (!lb) goto fail;
-		LeafHeader* lh = (LeafHeader*)lb;
-		uint32_t next = lh->next_leaf;
-		if (lh->record_count == 0 || lh->max_time < cutoff)
+		uint64_t txn = 0;
+		dd_status s = txn_id(db, &txn);
+		if (s != DD_OK)
 		{
-			/* Drop entire leaf */
-			removed_total += lh->record_count;
+			return s;
+		}
+		*out = txn;
+		if (txn != last_seen)
+		{
+			return DD_OK;
+		}
+		if (waited >= timeout_ms)
+		{
+			return note(db, DD_TIMEOUT, CDB_INVALID_PAGE, 0, "no commit within the timeout");
+		}
+		db->host.sleep_ms(db->host.ctx, backoff);
+		waited += backoff;
+		backoff = backoff * 2 < 5 ? backoff * 2 : 5;
+	}
+}
+
+dd_status cdb_wait_for_txn(cdb_db* db, uint64_t last_seen, uint32_t timeout_ms, uint64_t* out, dd_error* error)
+{
+	if (db == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a wait needs a store and an output");
+	}
+	*out = 0;
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = wait_for_txn(db, last_seen, timeout_ms, out);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+static dd_status prefetch(cdb_db* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi)
+{
+	uint32_t leaf = CDB_INVALID_PAGE;
+	uint32_t slot = 0;
+	uint32_t budget;
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	cursor_seek(db, symbol, time_lo, 0, time_hi, &leaf, &slot, NULL, NULL);
+	/* Touching more than the cache holds would only evict what was warmed. */
+	budget = db->cache_capacity > 8 ? db->cache_capacity - 8 : 1;
+	while (leaf != CDB_INVALID_PAGE && budget > 0)
+	{
+		uint8_t* lb = page_pin(db, leaf);
+		const leaf_header* lh;
+		uint32_t next;
+		bool done;
+		if (lb == NULL)
+		{
+			break;
+		}
+		lh = (const leaf_header*)lb;
+		next = lh->next_leaf;
+		done = leaf_count(lb) == 0 || lh->min_time > time_hi;
+		page_unpin(db, leaf);
+		if (done)
+		{
+			break;
+		}
+		leaf = next;
+		budget -= 1;
+	}
+	file_unlock(db);
+	return DD_OK;
+}
+
+dd_status cdb_prefetch(cdb_db* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi, dd_error* error)
+{
+	if (db == NULL || time_hi < time_lo)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a prefetch needs a store and an ordered range");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = prefetch(db, symbol, time_lo, time_hi);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+/* ---- Retention, corrections and copies ---------------------------------------------------------------------- */
+
+/* Drops the records below cutoff from a pinned leaf, adding their count to removed. */
+static dd_status leaf_drop_below(cdb_db* db, uint32_t leaf_pg, uint8_t* page, uint64_t cutoff, uint64_t* removed)
+{
+	const leaf_header* h = (const leaf_header*)page;
+	bool exact = false;
+	uint32_t cut;
+	if (leaf_count(page) == 0 || h->min_time >= cutoff)
+	{
+		return DD_OK;
+	}
+	cut = leaf_find(page, cutoff, 0, &exact);
+	if (cut == 0)
+	{
+		return DD_OK;
+	}
+	page_dirty(db, leaf_pg);
+	leaf_drop_front(page, cut);
+	leaf_refresh_bounds(page);
+	*removed += cut;
+	return leaf_count(page) != 0 ? leaf_compact(db, leaf_pg, page) : DD_OK;
+}
+
+/* Splices out, at every level, the index nodes whose leaf was freed or now lies wholly below cutoff, and moves the
+   key of each survivor to its leaf's first key. Leaves freed by the truncation stay free for the transaction: the
+   free list is LIFO, and no node is allocated here. */
+static dd_status truncate_index(cdb_db* db, root_page* root, uint64_t symbol, uint64_t cutoff)
+{
+	uint32_t lvl;
+	for (lvl = 0; lvl < CDB_MAX_LEVEL; ++lvl)
+	{
+		uint64_t prev_ref = NODE_REF_NIL;
+		uint64_t steps = 0;
+		for (;;)
+		{
+			uint64_t cur_ref;
+			uint64_t next_ref;
+			uint32_t target;
+			uint32_t np = 0;
+			uint8_t* nn;
+			bool drop = false;
+			uint64_t first_time = 0;
+			uint32_t first_seq = 0;
+			if (prev_ref == NODE_REF_NIL)
+			{
+				cur_ref = root->head_forward[lvl];
+			}
+			else
+			{
+				uint32_t pp = 0;
+				uint8_t* pn = node_load(db, prev_ref, &pp);
+				if (pn == NULL)
+				{
+					return pin_failure(db);
+				}
+				cur_ref = node_forward(pn, lvl);
+				page_unpin(db, pp);
+			}
+			if (cur_ref == NODE_REF_NIL)
+			{
+				break;
+			}
+			if (!chain_step(db, &steps, node_ref_page(cur_ref)))
+			{
+				return DD_MALFORMED;
+			}
+			nn = node_load(db, cur_ref, &np);
+			if (nn == NULL)
+			{
+				return pin_failure(db);
+			}
+			target = node_leaf(nn);
+			next_ref = node_forward(nn, lvl);
+			page_unpin(db, np);
+			if (target == CDB_INVALID_PAGE)
+			{
+				drop = true;
+			}
+			else
+			{
+				uint8_t* tb = page_pin(db, target);
+				const leaf_header* th;
+				if (tb == NULL)
+				{
+					return pin_failure(db);
+				}
+				th = (const leaf_header*)tb;
+				drop = th->symbol != symbol || leaf_count(tb) == 0 || th->max_time < cutoff;
+				if (!drop)
+				{
+					leaf_key_at(tb, 0, &first_time, &first_seq);
+				}
+				page_unpin(db, target);
+			}
+			if (drop)
+			{
+				if (prev_ref == NODE_REF_NIL)
+				{
+					root->head_forward[lvl] = next_ref;
+				}
+				else
+				{
+					uint32_t pp = 0;
+					uint8_t* pn = node_load(db, prev_ref, &pp);
+					if (pn == NULL)
+					{
+						return pin_failure(db);
+					}
+					node_set_forward(pn, lvl, next_ref);
+					page_dirty(db, pp);
+					page_unpin(db, pp);
+				}
+			}
+			else
+			{
+				nn = node_load(db, cur_ref, &np);
+				if (nn == NULL)
+				{
+					return pin_failure(db);
+				}
+				if (node_first_time(nn) != first_time || node_first_seq(nn) != first_seq)
+				{
+					node_set_key(nn, first_time, first_seq);
+					page_dirty(db, np);
+				}
+				page_unpin(db, np);
+				prev_ref = cur_ref;
+			}
+		}
+	}
+	root_recompute_level(root);
+	return DD_OK;
+}
+
+static dd_status truncate_before(cdb_db* db, uint64_t symbol, uint64_t cutoff)
+{
+	uint32_t root_pg = 0;
+	uint64_t removed = 0;
+	uint64_t steps = 0;
+	uint32_t leaf_pg;
+	uint32_t new_first = CDB_INVALID_PAGE;
+	uint8_t* rb;
+	root_page* root;
+	dd_status s = write_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = symdir_lookup(db, symbol, &root_pg, false);
+	if (s == DD_NOT_FOUND)
+	{
+		return write_nothing(db, DD_OK);
+	}
+	if (s != DD_OK)
+	{
+		return write_failed(db, s);
+	}
+
+	/* Whole leaves below the cutoff go; the first that survives may be cut. */
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
+	{
+		return write_failed(db, pin_failure(db));
+	}
+	leaf_pg = ((const root_page*)rb)->first_leaf;
+	page_unpin(db, root_pg);
+	while (leaf_pg != CDB_INVALID_PAGE)
+	{
+		uint8_t* lb;
+		leaf_header* lh;
+		uint32_t next;
+		if (!chain_step(db, &steps, leaf_pg))
+		{
+			return write_failed(db, DD_MALFORMED);
+		}
+		lb = page_pin(db, leaf_pg);
+		if (lb == NULL)
+		{
+			return write_failed(db, pin_failure(db));
+		}
+		if (leaf_damaged(lb))
+		{
 			page_unpin(db, leaf_pg);
-			if (page_free(db, leaf_pg) != CANDLEDB_OK) goto fail;
+			return write_failed(db, note(db, DD_MALFORMED, leaf_pg, 0, "the leaf header does not fit its layout"));
+		}
+		lh = (leaf_header*)lb;
+		next = lh->next_leaf;
+		if (leaf_count(lb) == 0 || lh->max_time < cutoff)
+		{
+			removed += leaf_count(lb);
+			page_unpin(db, leaf_pg);
+			s = page_free(db, leaf_pg);
+			if (s != DD_OK)
+			{
+				return write_failed(db, s);
+			}
 			leaf_pg = next;
 		}
 		else
 		{
-			/* Partial or full survival */
-			uint32_t r = leaf_drop_below(db, lb, cutoff);
-			removed_total += r;
-			if (r > 0) page_dirty(db, leaf_pg);
-			new_first = leaf_pg;
-			/* Clear prev pointer of new first leaf */
-			if (lh->prev_leaf != CANDLEDB_INVALID_PAGE)
+			s = leaf_drop_below(db, leaf_pg, lb, cutoff, &removed);
+			if (s != DD_OK)
 			{
-				lh->prev_leaf = CANDLEDB_INVALID_PAGE;
+				page_unpin(db, leaf_pg);
+				return write_failed(db, s);
+			}
+			new_first = leaf_pg;
+			if (lh->prev_leaf != CDB_INVALID_PAGE)
+			{
+				lh->prev_leaf = CDB_INVALID_PAGE;
 				page_dirty(db, leaf_pg);
 			}
 			page_unpin(db, leaf_pg);
@@ -4628,953 +5870,933 @@ CandleDB_Status candledb_truncate_before(CandleDB* db, uint64_t symbol, uint64_t
 		}
 	}
 
-	/* Now rebuild the skip list head: walk each level's chain, dropping
-	 * any node whose leaf_page is no longer referenced (i.e. < new_first
-	 * in the original chain). We simply walk forward[level] until we hit
-	 * a node whose leaf_page is `new_first` or later in the chain.
-	 *
-	 * "Later in the chain" is hard to compute without full traversal.
-	 * Instead: at each level we drop nodes whose leaf_page page id was
-	 * just freed. Since freed pages may be reused later by page_alloc
-	 * during this same transaction, and node_alloc_in_root may pick
-	 * those, freed-set checking against db->txn_allocated is unreliable.
-	 *
-	 * Simpler: walk each level; for each candidate node, pin its leaf
-	 * and check `lh->symbol != symbol` (leaf was freed and overwritten
-	 * later) OR `lh->max_time < cutoff` to decide whether to drop.
-	 * Because we haven't yet freed leaves that would be reused (freelist
-	 * is LIFO and we free leaves before allocating any nodes here),
-	 * leaves freed by truncate stay freed for this txn.
-	 */
 	rb = page_pin(db, root_pg);
-	if (!rb) goto fail;
-	root = (SymbolRootPage*)rb;
-	root->first_leaf = new_first;
-	if (new_first == CANDLEDB_INVALID_PAGE)
+	if (rb == NULL)
 	{
-		root->last_leaf = CANDLEDB_INVALID_PAGE;
+		return write_failed(db, pin_failure(db));
+	}
+	root = (root_page*)rb;
+	page_dirty(db, root_pg);
+	root->first_leaf = new_first;
+	if (new_first == CDB_INVALID_PAGE)
+	{
+		root->last_leaf = CDB_INVALID_PAGE;
 		root->leaf_count = 0;
 		root->min_time = UINT64_MAX;
 		root->max_time = 0;
 	}
 	else
 	{
-		/* Recompute leaf_count, min_time */
-		uint32_t cnt = 0;
-		uint64_t mn = UINT64_MAX;
+		/* Count the leaves left, and their earliest time. */
+		uint64_t leaves = 0;
+		uint64_t min_time = UINT64_MAX;
 		uint32_t walk = new_first;
-		uint32_t last = CANDLEDB_INVALID_PAGE;
-		while (walk != CANDLEDB_INVALID_PAGE)
+		uint32_t last = CDB_INVALID_PAGE;
+		while (walk != CDB_INVALID_PAGE)
 		{
-			uint8_t* wb = page_pin(db, walk);
-			if (!wb)
+			uint8_t* wb;
+			const leaf_header* wh;
+			uint32_t next;
+			if (!chain_step(db, &leaves, walk))
 			{
 				page_unpin(db, root_pg);
-				goto fail;
+				return write_failed(db, DD_MALFORMED);
 			}
-			LeafHeader* wh = (LeafHeader*)wb;
-			cnt++;
-			if (wh->min_time < mn) mn = wh->min_time;
+			wb = page_pin(db, walk);
+			if (wb == NULL)
+			{
+				page_unpin(db, root_pg);
+				return write_failed(db, pin_failure(db));
+			}
+			wh = (const leaf_header*)wb;
+			if (wh->min_time < min_time)
+			{
+				min_time = wh->min_time;
+			}
 			last = walk;
-			uint32_t nx = wh->next_leaf;
+			next = wh->next_leaf;
 			page_unpin(db, walk);
-			walk = nx;
+			walk = next;
 		}
-		root->leaf_count = cnt;
-		root->min_time = mn;
+		root->leaf_count = leaves;
+		root->min_time = min_time;
 		root->last_leaf = last;
 	}
-	root->record_count = (root->record_count > removed_total) ? (root->record_count - removed_total) : 0;
-
-	/* Walk each skip-list level, splicing out nodes whose target leaf
-	 * was freed (or whose max_time is below cutoff). We track only the
-	 * previous node_ref; nothing remains pinned between iterations. */
-	for (int lvl = 0; lvl < CANDLEDB_MAX_LEVEL; lvl++)
-	{
-		uint64_t prev_ref = NODE_REF_NIL; /* NIL = head */
-		for (;;)
-		{
-			uint64_t cur_ref;
-			if (prev_ref == NODE_REF_NIL) cur_ref = root->head_forward[lvl];
-			else
-			{
-				uint32_t pp;
-				SkipNode* pn = node_load(db, prev_ref, &pp);
-				if (!pn)
-				{
-					page_unpin(db, root_pg);
-					goto fail;
-				}
-				cur_ref = pn->forward[lvl];
-				page_unpin(db, pp);
-			}
-			if (cur_ref == NODE_REF_NIL) break;
-
-			uint32_t np;
-			SkipNode* nn = node_load(db, cur_ref, &np);
-			if (!nn)
-			{
-				page_unpin(db, root_pg);
-				goto fail;
-			}
-			uint32_t target_leaf = nn->leaf_page;
-			uint64_t next_ref = nn->forward[lvl];
-			page_unpin(db, np);
-
-			bool drop = false;
-			uint64_t new_first_time = 0;
-			uint32_t new_first_seq = 0;
-			if (target_leaf == CANDLEDB_INVALID_PAGE) drop = true;
-			else
-			{
-				uint8_t* tb = page_pin(db, target_leaf);
-				if (!tb) drop = true;
-				else
-				{
-					LeafHeader* th = (LeafHeader*)tb;
-					if (th->symbol != symbol || th->record_count == 0 || th->max_time < cutoff) drop = true;
-					else
-					{
-						leaf_key_at(tb, 0, &new_first_time, &new_first_seq);
-					}
-					page_unpin(db, target_leaf);
-				}
-			}
-
-			if (drop)
-			{
-				/* Splice out: prev.forward[lvl] = next_ref */
-				if (prev_ref == NODE_REF_NIL)
-				{
-					root->head_forward[lvl] = next_ref;
-				}
-				else
-				{
-					uint32_t pp;
-					SkipNode* pn = node_load(db, prev_ref, &pp);
-					if (!pn)
-					{
-						page_unpin(db, root_pg);
-						goto fail;
-					}
-					pn->forward[lvl] = next_ref;
-					page_dirty(db, pp);
-					page_unpin(db, pp);
-				}
-				/* prev_ref unchanged; loop continues */
-			}
-			else
-			{
-				/* Update first_time if needed */
-				SkipNode* nn2 = node_load(db, cur_ref, &np);
-				if (nn2 && (nn2->first_time != new_first_time || nn2->first_seq != new_first_seq))
-				{
-					nn2->first_time = new_first_time;
-					nn2->first_seq = new_first_seq;
-					page_dirty(db, np);
-				}
-				if (nn2) page_unpin(db, np);
-				prev_ref = cur_ref;
-			}
-		}
-	}
-
-	/* Recompute current_max_level */
-	uint8_t mxlvl = 1;
-	for (int i = CANDLEDB_MAX_LEVEL - 1; i >= 0; i--)
-	{
-		if (root->head_forward[i] != NODE_REF_NIL)
-		{
-			mxlvl = (uint8_t)(i + 1);
-			break;
-		}
-	}
-	root->current_max_level = mxlvl;
-
-	page_dirty(db, root_pg);
+	root->record_count = root->record_count > removed ? root->record_count - removed : 0;
+	s = truncate_index(db, root, symbol, cutoff);
 	page_unpin(db, root_pg);
-
-	CandleDB_Status cs = txn_commit(db);
-	file_unlock(db);
-	CDB_AUDIT(db);
-	return cs;
-
-fail:
-{
-	bool oom = db->cache_oom;
-	txn_rollback(db);
-	file_unlock(db);
-	CDB_AUDIT(db);
-	return oom ? CANDLEDB_FULL : CANDLEDB_ERROR;
-}
+	if (s != DD_OK)
+	{
+		return write_failed(db, s);
+	}
+	return write_done(db, true, "cdb_truncate_before");
 }
 
-/*============================================================================
- * Public API: delete_range
- *============================================================================*/
-
-CandleDB_Status candledb_delete_range(CandleDB* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi)
+dd_status cdb_truncate_before(cdb_db* db, uint64_t symbol, uint64_t time_exclusive, dd_error* error)
 {
-	if (!db || time_hi < time_lo) return CANDLEDB_INVAL;
-	if (db->readonly) return CANDLEDB_ERROR;
-
-	if (file_lock(db, true) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
+	if (db == NULL)
 	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
+		return fail_text(error, DD_INVALID_ARGUMENT, "no store");
 	}
-
-	uint32_t root_pg;
-	CandleDB_Status st = symdir_lookup(db, symbol, &root_pg, false);
-	if (st == CANDLEDB_NOT_FOUND)
 	{
-		file_unlock(db);
-		return CANDLEDB_OK;
+		uint64_t gen_before = db->err_gen;
+		dd_status result = truncate_before(db, symbol, time_exclusive);
+		return finish(db, gen_before, result, error);
 	}
-	if (st != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return st;
-	}
+}
 
-	if (txn_begin(db) != CANDLEDB_OK)
+static dd_status delete_range(cdb_db* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi)
+{
+	uint32_t root_pg = 0;
+	dd_status s = write_begin(db);
+	if (s != DD_OK)
 	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
+		return s;
 	}
-
-	/* Each pass removes the lowest surviving key in range, so progress is
-	 * guaranteed and no key list has to be materialized. */
+	s = symdir_lookup(db, symbol, &root_pg, false);
+	if (s == DD_NOT_FOUND)
+	{
+		return write_nothing(db, DD_OK);
+	}
+	if (s != DD_OK)
+	{
+		return write_failed(db, s);
+	}
+	/* Each pass removes the lowest key left in range, so it always progresses and no key list is built. */
 	for (;;)
 	{
-		uint64_t t;
-		uint32_t s;
-		CandleDB_Status f = find_first_ge(db, root_pg, time_lo, 0, &t, &s);
-		if (f == CANDLEDB_NOT_FOUND) break;
-		if (f != CANDLEDB_OK) goto fail;
-		if (t > time_hi) break;
-		if (symbol_delete(db, root_pg, t, s) != CANDLEDB_OK) goto fail;
-	}
-
-	{
-		CandleDB_Status cs = txn_commit(db);
-		file_unlock(db);
-		CDB_AUDIT(db);
-		return cs;
-	}
-
-fail:
-{
-	bool oom = db->cache_oom;
-	txn_rollback(db);
-	file_unlock(db);
-	CDB_AUDIT(db);
-	return oom ? CANDLEDB_FULL : CANDLEDB_ERROR;
-}
-}
-
-/*============================================================================
- * Public API: symbol drop, tailing, prefetch, backup
- *============================================================================*/
-
-CandleDB_Status candledb_symbol_drop(CandleDB* db, uint64_t symbol)
-{
-	if (!db) return CANDLEDB_INVAL;
-	if (db->readonly) return CANDLEDB_ERROR;
-
-	if (file_lock(db, true) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	/* Locate the directory slot itself, not just the root page. */
-	uint32_t pg, slot, root_pg = CANDLEDB_INVALID_PAGE;
-	uint32_t hit_pg = CANDLEDB_INVALID_PAGE, hit_slot = 0;
-	symdir_locate(symbol, &pg, &slot);
-	for (uint64_t probes = 0; probes < SYMDIR_TOTAL_SLOTS; probes++)
-	{
-		uint8_t* bytes = page_pin(db, pg);
-		if (!bytes)
+		uint64_t t = 0;
+		uint32_t sq = 0;
+		s = find_first_ge(db, root_pg, time_lo, 0, &t, &sq);
+		if (s == DD_NOT_FOUND || (s == DD_OK && t > time_hi))
 		{
-			file_unlock(db);
-			return CANDLEDB_ERROR;
+			break;
 		}
-		SymDirSlot* s = (SymDirSlot*)bytes + slot;
-		bool empty = symdir_slot_empty(s);
-		if (!empty && s->symbol == symbol && s->root_page != SYMDIR_TOMBSTONE)
+		if (s == DD_OK)
 		{
-			root_pg = s->root_page;
+			s = symbol_delete(db, root_pg, t, sq);
+		}
+		if (s != DD_OK)
+		{
+			return write_failed(db, s);
+		}
+	}
+	return write_done(db, true, "cdb_delete_range");
+}
+
+dd_status cdb_delete_range(cdb_db* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi, dd_error* error)
+{
+	if (db == NULL || time_hi < time_lo)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a delete needs a store and an ordered range");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = delete_range(db, symbol, time_lo, time_hi);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+/* Frees a chain of pages, each pinned only to read its link: leaves by next_leaf, node pages by next_node_page. */
+static dd_status free_chain(cdb_db* db, uint32_t first, bool leaves)
+{
+	uint32_t pg = first;
+	uint64_t steps = 0;
+	while (pg != CDB_INVALID_PAGE)
+	{
+		uint8_t* b;
+		uint32_t next;
+		dd_status s;
+		if (!chain_step(db, &steps, pg))
+		{
+			return DD_MALFORMED;
+		}
+		b = page_pin(db, pg);
+		if (b == NULL)
+		{
+			return pin_failure(db);
+		}
+		next = leaves ? ((const leaf_header*)b)->next_leaf : ((const node_page_header*)b)->next_node_page;
+		page_unpin(db, pg);
+		s = page_free(db, pg);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		pg = next;
+	}
+	return DD_OK;
+}
+
+static dd_status symbol_drop(cdb_db* db, uint64_t symbol)
+{
+	uint32_t pg = 0;
+	uint32_t slot = 0;
+	uint32_t root_pg = CDB_INVALID_PAGE;
+	uint32_t hit_pg = CDB_INVALID_PAGE;
+	uint32_t hit_slot = 0;
+	uint32_t first_leaf;
+	uint32_t node_pg;
+	uint32_t probes;
+	uint8_t* rb;
+	uint8_t* bytes;
+	symdir_slot* s;
+	meta_page* m;
+	dd_status st = write_begin(db);
+	if (st != DD_OK)
+	{
+		return st;
+	}
+	/* The directory slot itself, not just the root page. */
+	symdir_locate(symbol, &pg, &slot);
+	for (probes = 0; probes < (uint32_t)SYMDIR_TOTAL_SLOTS; ++probes)
+	{
+		const symdir_slot* cs;
+		bool empty;
+		bytes = symdir_pin(db, pg);
+		if (bytes == NULL)
+		{
+			return write_failed(db, pin_failure(db));
+		}
+		cs = (const symdir_slot*)bytes + slot;
+		empty = symdir_slot_empty(cs);
+		if (!empty && cs->symbol == symbol && cs->root_page != SYMDIR_TOMBSTONE)
+		{
+			root_pg = cs->root_page;
 			hit_pg = pg;
 			hit_slot = slot;
 		}
 		page_unpin(db, pg);
-		if (empty || root_pg != CANDLEDB_INVALID_PAGE) break;
-		slot++;
-		if (slot == SYMDIR_SLOTS_PER_PAGE)
+		if (empty || root_pg != CDB_INVALID_PAGE)
 		{
-			slot = 0;
-			pg++;
-			if (pg >= CANDLEDB_SYMDIR_START + CANDLEDB_SYMDIR_PAGES) pg = CANDLEDB_SYMDIR_START;
-		}
-	}
-	if (root_pg == CANDLEDB_INVALID_PAGE)
-	{
-		file_unlock(db);
-		return CANDLEDB_NOT_FOUND;
-	}
-
-	if (txn_begin(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint32_t first_leaf, node_pg;
-	{
-		uint8_t* rb = page_pin(db, root_pg);
-		if (!rb) goto fail;
-		SymbolRootPage* root = (SymbolRootPage*)rb;
-		first_leaf = root->first_leaf;
-		node_pg = root->current_node_page;
-		page_unpin(db, root_pg);
-	}
-
-	for (uint32_t lp = first_leaf; lp != CANDLEDB_INVALID_PAGE;)
-	{
-		uint8_t* lb = page_pin(db, lp);
-		if (!lb) goto fail;
-		uint32_t nx = ((LeafHeader*)lb)->next_leaf;
-		page_unpin(db, lp);
-		if (page_free(db, lp) != CANDLEDB_OK) goto fail;
-		lp = nx;
-	}
-	for (uint32_t np = node_pg; np != CANDLEDB_INVALID_PAGE;)
-	{
-		uint8_t* nb = page_pin(db, np);
-		if (!nb) goto fail;
-		uint32_t nx = ((NodePageHeader*)nb)->next_node_page;
-		page_unpin(db, np);
-		if (page_free(db, np) != CANDLEDB_OK) goto fail;
-		np = nx;
-	}
-	if (page_free(db, root_pg) != CANDLEDB_OK) goto fail;
-
-	{
-		uint8_t* bytes = page_pin(db, hit_pg);
-		if (!bytes) goto fail;
-		SymDirSlot* s = (SymDirSlot*)bytes + hit_slot;
-		s->symbol = symbol;
-		s->root_page = SYMDIR_TOMBSTONE;
-		page_dirty(db, hit_pg);
-		page_unpin(db, hit_pg);
-	}
-	{
-		MetaPage* m = &db->meta_buf[db->active_meta];
-		if (m->symbol_count) m->symbol_count--;
-	}
-
-	{
-		CandleDB_Status cs = txn_commit(db);
-		file_unlock(db);
-		CDB_AUDIT(db);
-		return cs;
-	}
-
-fail:
-{
-	bool oom = db->cache_oom;
-	txn_rollback(db);
-	file_unlock(db);
-	CDB_AUDIT(db);
-	return oom ? CANDLEDB_FULL : CANDLEDB_ERROR;
-}
-}
-
-static void cdb_sleep_us(uint32_t us)
-{
-#ifdef _WIN32
-	Sleep(us < 1000 ? 1 : us / 1000);
-#else
-	struct timespec ts;
-	ts.tv_sec = us / 1000000u;
-	ts.tv_nsec = (long)(us % 1000000u) * 1000L;
-	nanosleep(&ts, NULL);
-#endif
-}
-
-CandleDB_Status candledb_wait_for_txn(CandleDB* db, uint64_t last_seen, uint32_t timeout_ms, uint64_t* out)
-{
-	if (!db || !out) return CANDLEDB_INVAL;
-	*out = 0;
-
-	uint32_t waited_us = 0;
-	uint32_t backoff_us = 100;
-	for (;;)
-	{
-		uint64_t txn;
-		CandleDB_Status st = candledb_txn_id(db, &txn);
-		if (st != CANDLEDB_OK) return st;
-		if (txn != last_seen)
-		{
-			*out = txn;
-			return CANDLEDB_OK;
-		}
-		if (waited_us >= (uint64_t)timeout_ms * 1000u)
-		{
-			*out = txn;
-			return CANDLEDB_NOT_FOUND;
-		}
-		cdb_sleep_us(backoff_us);
-		waited_us += backoff_us;
-		if (backoff_us < 5000) backoff_us *= 2;
-	}
-}
-
-CandleDB_Status candledb_prefetch(CandleDB* db, uint64_t symbol, uint64_t time_lo, uint64_t time_hi)
-{
-	if (!db || time_hi < time_lo) return CANDLEDB_INVAL;
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint32_t leaf, slot;
-	cursor_seek(db, symbol, time_lo, 0, time_hi, &leaf, &slot, NULL, NULL);
-
-	/* Touching more than the cache holds would just evict what we warmed. */
-	uint32_t budget = db->cache_capacity > 8 ? db->cache_capacity - 8 : 1;
-	while (leaf != CANDLEDB_INVALID_PAGE && budget--)
-	{
-		uint8_t* lb = page_pin(db, leaf);
-		if (!lb) break;
-		LeafHeader* lh = (LeafHeader*)lb;
-		uint32_t nx = lh->next_leaf;
-		bool done = (lh->record_count == 0) || (lh->min_time > time_hi);
-		page_unpin(db, leaf);
-		if (done) break;
-		leaf = nx;
-	}
-
-	file_unlock(db);
-	return CANDLEDB_OK;
-}
-
-/* Open the backup destination without truncating it, refuse it if it is
- * the database file itself — "wb" would empty the live file before a page
- * had been copied — and only then truncate. NULL means failure, with the
- * cause recorded in last_error. */
-static FILE* backup_open(CandleDB* db, const char* path)
-{
-#ifdef _WIN32
-	HANDLE h = path_create_file(path, GENERIC_WRITE, OPEN_ALWAYS);
-	if (h == INVALID_HANDLE_VALUE)
-	{
-		set_err(db, CANDLEDB_ERROR, os_last_error(), CANDLEDB_INVALID_PAGE, "backup destination could not be opened");
-		return NULL;
-	}
-	if (same_file(h, db->fd))
-	{
-		CloseHandle(h);
-		set_err(db, CANDLEDB_INVAL, 0, CANDLEDB_INVALID_PAGE, "backup destination is the database file itself");
-		return NULL;
-	}
-	int fd = SetEndOfFile(h) ? _open_osfhandle((intptr_t)h, 0) : -1;
-	if (fd < 0)
-	{
-		set_err(db, CANDLEDB_ERROR, os_last_error(), CANDLEDB_INVALID_PAGE,
-		        "backup destination could not be truncated");
-		CloseHandle(h);
-		return NULL;
-	}
-	FILE* f = _fdopen(fd, "wb");
-	if (!f) _close(fd);
-#else
-	int fd = open(path, O_WRONLY | O_CREAT, 0644);
-	if (fd < 0)
-	{
-		set_err(db, CANDLEDB_ERROR, os_last_error(), CANDLEDB_INVALID_PAGE, "backup destination could not be opened");
-		return NULL;
-	}
-	struct stat a, b;
-	if (fstat(fd, &a) == 0 && fstat(db->fd, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
-	{
-		close(fd);
-		set_err(db, CANDLEDB_INVAL, 0, CANDLEDB_INVALID_PAGE, "backup destination is the database file itself");
-		return NULL;
-	}
-	if (ftruncate(fd, 0) != 0)
-	{
-		set_err(db, CANDLEDB_ERROR, os_last_error(), CANDLEDB_INVALID_PAGE,
-		        "backup destination could not be truncated");
-		close(fd);
-		return NULL;
-	}
-	FILE* f = fdopen(fd, "wb");
-	if (!f) close(fd);
-#endif
-	if (!f)
-		set_err(db, CANDLEDB_ERROR, os_last_error(), CANDLEDB_INVALID_PAGE, "backup destination could not be opened");
-	return f;
-}
-
-CandleDB_Status candledb_backup(CandleDB* db, const char* dest_path)
-{
-	if (!db || !dest_path) return CANDLEDB_INVAL;
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
-	{
-		file_unlock(db);
-		return CANDLEDB_ERROR;
-	}
-
-	uint64_t pages = db->meta_buf[db->active_meta].total_pages_allocated;
-	uint8_t* buf = (uint8_t*)malloc(CANDLEDB_PAGE_SIZE);
-	if (!buf)
-	{
-		file_unlock(db);
-		return set_err(db, CANDLEDB_ERROR, 0, CANDLEDB_INVALID_PAGE, "backup buffer allocation failed");
-	}
-	FILE* f = backup_open(db, dest_path);
-	if (!f)
-	{
-		free(buf);
-		file_unlock(db);
-		return db->last_error.status;
-	}
-
-	CandleDB_Status st = CANDLEDB_OK;
-	for (uint64_t p = 0; p < pages; p++)
-	{
-		if (io_read(db, (uint32_t)p, buf) != CANDLEDB_OK)
-		{
-			st = CANDLEDB_ERROR;
 			break;
 		}
-		if (fwrite(buf, 1, CANDLEDB_PAGE_SIZE, f) != CANDLEDB_PAGE_SIZE)
-		{
-			st = set_err(db, CANDLEDB_ERROR, os_last_error(), (uint32_t)p, "backup write failed");
-			break;
-		}
+		symdir_step(&pg, &slot);
 	}
-
-	if (st == CANDLEDB_OK && fflush(f) != 0) st = CANDLEDB_ERROR;
-	fclose(f);
-	free(buf);
-	file_unlock(db);
-	return st;
-}
-
-/*============================================================================
- * Public API: diagnostics
- *============================================================================*/
-const char* candledb_strerror(CandleDB_Status status)
-{
-	switch (status)
+	if (root_pg == CDB_INVALID_PAGE)
 	{
-	case CANDLEDB_OK: return "ok";
-	case CANDLEDB_NOT_FOUND: return "not found";
-	case CANDLEDB_ERROR: return "i/o or system error";
-	case CANDLEDB_FULL: return "capacity exhausted";
-	case CANDLEDB_CORRUPT: return "corrupt or unrecognized file";
-	case CANDLEDB_INVAL: return "invalid argument";
+		return write_nothing(db, DD_NOT_FOUND);
 	}
-	return "unknown status";
-}
-
-void candledb_last_error(CandleDB* db, CandleDB_Error* out)
-{
-	if (!out) return;
-	if (!db)
+	rb = page_pin(db, root_pg);
+	if (rb == NULL)
 	{
-		memset(out, 0, sizeof(*out));
-		out->page = CANDLEDB_INVALID_PAGE;
-		snprintf(out->message, sizeof(out->message), "no database handle");
-		return;
+		return write_failed(db, pin_failure(db));
 	}
-	*out = db->last_error;
-	if (out->message[0] == 0) snprintf(out->message, sizeof(out->message), "%s", candledb_strerror(out->status));
-}
-
-/*============================================================================
- * Public API: verify
- *============================================================================*/
-
-static void vfy_err(CandleDB_VerifyReport* r, const char* fmt, ...)
-{
-	r->errors++;
-	if (r->first_error[0]) return;
-	va_list ap;
-	va_start(ap, fmt);
-	vsnprintf(r->first_error, sizeof(r->first_error), fmt, ap);
-	va_end(ap);
-}
-
-static void verify_symbol(CandleDB* db, uint64_t symbol, uint32_t root_pg, CandleDB_VerifyReport* r)
-{
-	uint8_t* rb = page_pin(db, root_pg);
-	if (!rb)
-	{
-		vfy_err(r, "symbol %llu: root page %u unreadable", (unsigned long long)symbol, root_pg);
-		return;
-	}
-	SymbolRootPage root = *(SymbolRootPage*)rb; /* copy: leaves get pinned below */
+	first_leaf = ((const root_page*)rb)->first_leaf;
+	node_pg = ((const root_page*)rb)->current_node_page;
 	page_unpin(db, root_pg);
-
-	if (root.symbol != symbol)
-		vfy_err(r, "symbol %llu: root page holds %llu", (unsigned long long)symbol, (unsigned long long)root.symbol);
-
-	uint64_t leaves = 0, records = 0;
-	uint64_t seen_min = UINT64_MAX, seen_max = 0;
-	uint32_t prev_leaf = CANDLEDB_INVALID_PAGE, last_leaf = CANDLEDB_INVALID_PAGE;
-	uint64_t prev_time = 0;
-	uint32_t prev_seq = 0;
-	bool have_prev = false;
-
-	/* A corrupt next_leaf could form a cycle, so bound the walk. */
-	uint64_t limit = root.leaf_count + 8;
-	uint32_t lp = root.first_leaf;
-
-	while (lp != CANDLEDB_INVALID_PAGE)
+	st = free_chain(db, first_leaf, true);
+	if (st == DD_OK)
 	{
-		if (leaves >= limit)
-		{
-			vfy_err(r, "symbol %llu: leaf chain exceeds leaf_count %llu (cycle?)", (unsigned long long)symbol,
-			        (unsigned long long)root.leaf_count);
-			return;
-		}
-		uint8_t* lb = page_pin(db, lp);
-		if (!lb)
-		{
-			vfy_err(r, "symbol %llu: leaf page %u unreadable", (unsigned long long)symbol, lp);
-			return;
-		}
-		LeafHeader* h = (LeafHeader*)lb;
-
-		if (h->symbol != symbol)
-			vfy_err(r, "leaf %u: symbol %llu, expected %llu", lp, (unsigned long long)h->symbol,
-			        (unsigned long long)symbol);
-		if (h->record_size != root.record_size)
-			vfy_err(r, "leaf %u: record_size %u, root says %u", lp, h->record_size, root.record_size);
-		if (h->prev_leaf != prev_leaf) vfy_err(r, "leaf %u: prev_leaf %u, expected %u", lp, h->prev_leaf, prev_leaf);
-		if (h->record_count == 0) vfy_err(r, "leaf %u: empty leaf left in the chain", lp);
-
-		uint32_t slots_end = LEAF_HDR_SIZE + h->record_count * (uint32_t)LEAF_SLOT_SIZE;
-		if (!h->record_size && (h->value_heap_bottom > CDB_PAGE_BODY || slots_end > h->value_heap_bottom))
-			vfy_err(r, "leaf %u: slot dir ends at %u, heap bottom %u", lp, slots_end, h->value_heap_bottom);
-		if (h->record_size && h->record_count > LEAF_FIXED_CAP(h->record_size))
-			vfy_err(r, "leaf %u: %u records exceeds fixed capacity %u", lp, h->record_count,
-			        LEAF_FIXED_CAP(h->record_size));
-
-		for (uint32_t i = 0; i < h->record_count; i++)
-		{
-			uint64_t kt;
-			uint32_t ks;
-			leaf_key_at(lb, i, &kt, &ks);
-			if (have_prev && key_cmp(kt, ks, prev_time, prev_seq) <= 0)
-			{
-				vfy_err(r, "leaf %u slot %u: key %llu/%u not above %llu/%u", lp, i, (unsigned long long)kt, ks,
-				        (unsigned long long)prev_time, prev_seq);
-			}
-			prev_time = kt;
-			prev_seq = ks;
-			have_prev = true;
-
-			if (!h->record_size)
-			{
-				const LeafSlot* ls = (const LeafSlot*)(lb + LEAF_HDR_SIZE);
-				if (ls[i].value_offset < h->value_heap_bottom ||
-				    (uint32_t)ls[i].value_offset + ls[i].value_len > CDB_PAGE_BODY)
-					vfy_err(r, "leaf %u slot %u: value [%u,+%u) outside the heap", lp, i, ls[i].value_offset,
-					        ls[i].value_len);
-			}
-		}
-
-		if (h->record_count)
-		{
-			uint64_t ft, lt;
-			uint32_t fs, lsq;
-			leaf_key_at(lb, 0, &ft, &fs);
-			leaf_key_at(lb, h->record_count - 1, &lt, &lsq);
-			if (h->min_time != ft || h->max_time != lt)
-				vfy_err(r, "leaf %u: header range %llu..%llu, records %llu..%llu", lp, (unsigned long long)h->min_time,
-				        (unsigned long long)h->max_time, (unsigned long long)ft, (unsigned long long)lt);
-			if (ft < seen_min) seen_min = ft;
-			if (lt > seen_max) seen_max = lt;
-		}
-
-		records += h->record_count;
-		leaves++;
-		prev_leaf = lp;
-		last_leaf = lp;
-		uint32_t nx = h->next_leaf;
-		page_unpin(db, lp);
-		lp = nx;
+		st = free_chain(db, node_pg, false);
 	}
-
-	if (leaves != root.leaf_count)
-		vfy_err(r, "symbol %llu: walked %llu leaves, root says %llu", (unsigned long long)symbol,
-		        (unsigned long long)leaves, (unsigned long long)root.leaf_count);
-	if (records != root.record_count)
-		vfy_err(r, "symbol %llu: counted %llu records, root says %llu", (unsigned long long)symbol,
-		        (unsigned long long)records, (unsigned long long)root.record_count);
-	if (last_leaf != root.last_leaf)
-		vfy_err(r, "symbol %llu: chain ends at %u, root says %u", (unsigned long long)symbol, last_leaf,
-		        root.last_leaf);
-	if (records)
+	if (st == DD_OK)
 	{
-		if (root.min_time != seen_min || root.max_time != seen_max)
-			vfy_err(r, "symbol %llu: root range %llu..%llu, leaves %llu..%llu", (unsigned long long)symbol,
-			        (unsigned long long)root.min_time, (unsigned long long)root.max_time, (unsigned long long)seen_min,
-			        (unsigned long long)seen_max);
+		st = page_free(db, root_pg);
 	}
-
-	/* Every skip-list level must be ascending, and each node's key must
-	 * still match the first key of the leaf it points at. */
-	for (int lvl = 0; lvl < CANDLEDB_MAX_LEVEL; lvl++)
+	if (st != DD_OK)
 	{
-		uint64_t ref = root.head_forward[lvl];
+		return write_failed(db, st);
+	}
+	bytes = symdir_pin(db, hit_pg);
+	if (bytes == NULL)
+	{
+		return write_failed(db, pin_failure(db));
+	}
+	s = (symdir_slot*)bytes + hit_slot;
+	s->symbol = symbol;
+	s->root_page = SYMDIR_TOMBSTONE;
+	page_dirty(db, hit_pg);
+	page_unpin(db, hit_pg);
+	m = meta_active(db);
+	if (m->symbol_count > 0)
+	{
+		m->symbol_count -= 1;
+	}
+	return write_done(db, true, "cdb_symbol_drop");
+}
+
+dd_status cdb_symbol_drop(cdb_db* db, uint64_t symbol, dd_error* error)
+{
+	if (db == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "no store");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = symbol_drop(db, symbol);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+/* Copies the committed extent into a private file. The caller holds the source's shared lock. */
+static dd_status backup_pages(cdb_db* db, const cdb_file* dest)
+{
+	uint64_t pages = meta_active(db)->total_pages;
+	uint64_t p;
+	dd_status s;
+	if (dest->writer.write_at == NULL)
+	{
+		return note(db, DD_UNSUPPORTED, CDB_INVALID_PAGE, 0, "the backup staging file is not writable");
+	}
+	for (p = 0; p < pages; ++p)
+	{
+		s = io_read(db, (uint32_t)p, db->scratch, false);
+		if (s != DD_OK)
+		{
+			return s;
+		}
+		s = dest->writer.write_at(dest->writer.ctx, p * CDB_PAGE_SIZE, dd_view_u8_make(db->scratch, CDB_PAGE_SIZE));
+		if (s != DD_OK)
+		{
+			uint32_t os_error = db->host.os_error != NULL ? db->host.os_error(db->host.ctx, dest) : 0;
+			return note(db, s, (uint32_t)p, os_error, "backup write failed");
+		}
+	}
+	if (dest->writer.flush != NULL)
+	{
+		s = dest->writer.flush(dest->writer.ctx);
+		if (s != DD_OK)
+		{
+			uint32_t os_error = db->host.os_error != NULL ? db->host.os_error(db->host.ctx, dest) : 0;
+			return note(db, s, CDB_INVALID_PAGE, os_error, "the backup could not be flushed");
+		}
+	}
+	return DD_OK;
+}
+
+static dd_status backup(cdb_db* db, dd_string path)
+{
+	cdb_file dest;
+	dd_error detail = {0};
+	dd_status s;
+	if (db->host.publish == NULL)
+	{
+		return note(db, DD_UNSUPPORTED, CDB_INVALID_PAGE, 0, "the host does not support publishing backups");
+	}
+	s = read_begin(db);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = db->host.open(db->host.ctx, path, CDB_OPEN_STAGE, &dest, &detail);
+	if (s != DD_OK)
+	{
+		file_unlock(db);
+		return note(db, s, CDB_INVALID_PAGE, 0,
+		            detail.text[0] != '\0' ? detail.text : "the backup could not be staged");
+	}
+	s = backup_pages(db, &dest);
+	file_unlock(db);
+	if (s == DD_OK)
+	{
+		detail.text[0] = '\0';
+		s = db->host.publish(db->host.ctx, &dest, path, &detail);
+		if (s != DD_OK)
+		{
+			s = note(db, s, CDB_INVALID_PAGE, 0,
+			         detail.text[0] != '\0' ? detail.text : "the backup could not be published");
+		}
+	}
+	db->host.close(db->host.ctx, &dest);
+	return s;
+}
+
+dd_status cdb_backup(cdb_db* db, dd_string path, dd_error* error)
+{
+	if (db == NULL || path.len == 0 || path.p == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a backup needs a store and a path");
+	}
+	{
+		uint64_t gen_before = db->err_gen;
+		dd_status result = backup(db, path);
+		return finish(db, gen_before, result, error);
+	}
+}
+
+/* ---- Verification ------------------------------------------------------------------------------------------- */
+
+/* Counts a problem; true for the first, whose words the caller then writes into first_error. */
+static bool vfy_first(cdb_verify_report* r)
+{
+	r->errors += 1;
+	return r->errors == 1;
+}
+
+/* Checks a leaf's own layout and the order of its keys after (*prev_time, *prev_seq). */
+static void verify_leaf(const uint8_t* lb, uint32_t lp, uint64_t symbol, const root_page* root, uint32_t prev_leaf,
+                        bool* have_prev, uint64_t* prev_time, uint32_t* prev_seq, cdb_verify_report* r)
+{
+	const leaf_header* h = (const leaf_header*)lb;
+	uint32_t count = leaf_count(lb);
+	uint32_t i;
+	if (h->symbol != symbol && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error, "leaf %" PRIu32 ": symbol %" PRIu64 ", expected %" PRIu64,
+		               lp, h->symbol, symbol);
+	}
+	if (h->record_size != root->record_size && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "leaf %" PRIu32 ": record_size %" PRIu32 ", root says %" PRIu32, lp, h->record_size,
+		               root->record_size);
+	}
+	if (h->prev_leaf != prev_leaf && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "leaf %" PRIu32 ": prev_leaf %" PRIu32 ", expected %" PRIu32, lp, h->prev_leaf, prev_leaf);
+	}
+	if (h->record_count == 0 && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error, "leaf %" PRIu32 ": an empty leaf left in the chain", lp);
+	}
+	if (leaf_damaged(lb) && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "leaf %" PRIu32 ": %" PRIu32 " records do not fit its layout (heap bottom %" PRIu32 ")", lp,
+		               h->record_count, h->value_heap_bottom);
+	}
+	for (i = 0; i < count; ++i)
+	{
+		uint64_t kt;
+		uint32_t ks;
+		leaf_key_at(lb, i, &kt, &ks);
+		if (*have_prev && key_cmp(kt, ks, *prev_time, *prev_seq) <= 0 && vfy_first(r))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "leaf %" PRIu32 " slot %" PRIu32 ": key %" PRIu64 "/%" PRIu32 " not above %" PRIu64
+			               "/%" PRIu32,
+			               lp, i, kt, ks, *prev_time, *prev_seq);
+		}
+		*prev_time = kt;
+		*prev_seq = ks;
+		*have_prev = true;
+		if (h->record_size == 0)
+		{
+			uint32_t offset = slot_value_offset(lb, i);
+			uint32_t len = slot_value_len(lb, i);
+			if ((offset < h->value_heap_bottom || (uint64_t)offset + len > PAGE_BODY) && vfy_first(r))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "leaf %" PRIu32 " slot %" PRIu32 ": value [%" PRIu32 ",+%" PRIu32 ") outside the heap",
+				               lp, i, offset, len);
+			}
+		}
+	}
+	if (count != 0)
+	{
+		uint64_t ft;
+		uint64_t lt;
+		uint32_t fs;
+		uint32_t ls;
+		leaf_key_at(lb, 0, &ft, &fs);
+		leaf_key_at(lb, count - 1, &lt, &ls);
+		if ((h->min_time != ft || h->max_time != lt) && vfy_first(r))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "leaf %" PRIu32 ": header range %" PRIu64 "..%" PRIu64 ", records %" PRIu64 "..%" PRIu64, lp,
+			               h->min_time, h->max_time, ft, lt);
+		}
+	}
+}
+
+/* Checks every level of the symbol's skip list ascends, and each node's key is its leaf's first. */
+static void verify_index(cdb_db* db, uint64_t symbol, const root_page* root, uint64_t limit, cdb_verify_report* r)
+{
+	uint32_t lvl;
+	for (lvl = 0; lvl < CDB_MAX_LEVEL; ++lvl)
+	{
+		uint64_t ref = root->head_forward[lvl];
 		uint64_t steps = 0;
 		uint64_t nt = 0;
 		uint32_t ns = 0;
 		bool have = false;
 		while (ref != NODE_REF_NIL)
 		{
-			if (steps++ > limit)
+			uint32_t np = 0;
+			const uint8_t* n;
+			uint64_t ft;
+			uint32_t fs;
+			uint32_t lpg;
+			uint64_t next;
+			steps += 1;
+			if (steps > limit)
 			{
-				vfy_err(r, "symbol %llu level %d: node chain exceeds %llu (cycle?)", (unsigned long long)symbol, lvl,
-				        (unsigned long long)limit);
+				if (vfy_first(r))
+				{
+					(void)snprintf(r->first_error, sizeof r->first_error,
+					               "symbol %" PRIu64 " level %" PRIu32 ": node chain exceeds %" PRIu64 " (cycle?)",
+					               symbol, lvl, limit);
+				}
 				break;
 			}
-			uint32_t np;
-			SkipNode* n = node_load(db, ref, &np);
-			if (!n)
+			n = node_load(db, ref, &np);
+			if (n == NULL)
 			{
-				vfy_err(r, "symbol %llu level %d: node page unreadable", (unsigned long long)symbol, lvl);
+				if (vfy_first(r))
+				{
+					(void)snprintf(r->first_error, sizeof r->first_error,
+					               "symbol %" PRIu64 " level %" PRIu32 ": node page unreadable", symbol, lvl);
+				}
 				break;
 			}
-			uint64_t ft = n->first_time;
-			uint32_t fs = n->first_seq;
-			uint32_t lpg = n->leaf_page;
-			uint64_t next = n->forward[lvl];
+			ft = node_first_time(n);
+			fs = node_first_seq(n);
+			lpg = node_leaf(n);
+			next = node_forward(n, lvl);
 			page_unpin(db, np);
-
-			if (have && key_cmp(ft, fs, nt, ns) <= 0)
-				vfy_err(r, "symbol %llu level %d: node key %llu/%u not above %llu/%u", (unsigned long long)symbol, lvl,
-				        (unsigned long long)ft, fs, (unsigned long long)nt, ns);
+			if (have && key_cmp(ft, fs, nt, ns) <= 0 && vfy_first(r))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "symbol %" PRIu64 " level %" PRIu32 ": node key %" PRIu64 "/%" PRIu32
+				               " not above %" PRIu64 "/%" PRIu32,
+				               symbol, lvl, ft, fs, nt, ns);
+			}
 			nt = ft;
 			ns = fs;
 			have = true;
-
-			if (lpg != CANDLEDB_INVALID_PAGE)
+			if (lpg != CDB_INVALID_PAGE)
 			{
-				uint8_t* lb = page_pin(db, lpg);
-				if (!lb) vfy_err(r, "symbol %llu level %d: leaf %u unreadable", (unsigned long long)symbol, lvl, lpg);
+				const uint8_t* lb = page_pin(db, lpg);
+				if (lb == NULL)
+				{
+					if (vfy_first(r))
+					{
+						(void)snprintf(r->first_error, sizeof r->first_error,
+						               "symbol %" PRIu64 " level %" PRIu32 ": leaf %" PRIu32 " unreadable", symbol, lvl,
+						               lpg);
+					}
+				}
 				else
 				{
-					LeafHeader* h = (LeafHeader*)lb;
+					const leaf_header* h = (const leaf_header*)lb;
 					uint64_t kt = 0;
 					uint32_t ks = 0;
-					if (h->record_count) leaf_key_at(lb, 0, &kt, &ks);
-					if (h->symbol != symbol || h->record_count == 0 || kt != ft || ks != fs)
-						vfy_err(r,
-						        "symbol %llu level %d: node key %llu/%u does not "
-						        "match leaf %u",
-						        (unsigned long long)symbol, lvl, (unsigned long long)ft, fs, lpg);
+					if (leaf_count(lb) != 0)
+					{
+						leaf_key_at(lb, 0, &kt, &ks);
+					}
+					if ((h->symbol != symbol || leaf_count(lb) == 0 || kt != ft || ks != fs) && vfy_first(r))
+					{
+						(void)snprintf(r->first_error, sizeof r->first_error,
+						               "symbol %" PRIu64 " level %" PRIu32 ": node key %" PRIu64 "/%" PRIu32
+						               " does not match leaf %" PRIu32,
+						               symbol, lvl, ft, fs, lpg);
+					}
 					page_unpin(db, lpg);
 				}
 			}
 			ref = next;
 		}
 	}
+}
 
+static void verify_symbol(cdb_db* db, uint64_t symbol, uint32_t root_pg, cdb_verify_report* r)
+{
+	const uint8_t* rb = page_pin(db, root_pg);
+	root_page root;
+	uint64_t leaves = 0;
+	uint64_t records = 0;
+	uint64_t seen_min = UINT64_MAX;
+	uint64_t seen_max = 0;
+	uint32_t prev_leaf = CDB_INVALID_PAGE;
+	uint32_t last_leaf = CDB_INVALID_PAGE;
+	uint64_t prev_time = 0;
+	uint32_t prev_seq = 0;
+	bool have_prev = false;
+	uint64_t limit;
+	uint32_t lp;
+	if (rb == NULL)
+	{
+		if (vfy_first(r))
+		{
+			(void)snprintf(r->first_error, sizeof r->first_error,
+			               "symbol %" PRIu64 ": root page %" PRIu32 " unreadable", symbol, root_pg);
+		}
+		return;
+	}
+	memcpy(&root, rb, sizeof root); /* a copy: leaves are pinned below */
+	page_unpin(db, root_pg);
+	if (root.symbol != symbol && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error, "symbol %" PRIu64 ": root page holds %" PRIu64, symbol,
+		               root.symbol);
+	}
+	/* A damaged next_leaf could form a cycle, so the walk is bounded, by a count the file cannot inflate. */
+	limit = (root.leaf_count < meta_active(db)->total_pages ? root.leaf_count : meta_active(db)->total_pages) + 8;
+	lp = root.first_leaf;
+	while (lp != CDB_INVALID_PAGE)
+	{
+		const uint8_t* lb;
+		const leaf_header* h;
+		uint32_t next;
+		if (leaves >= limit)
+		{
+			if (vfy_first(r))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "symbol %" PRIu64 ": leaf chain exceeds %" PRIu64 " leaves (cycle?)", symbol, limit);
+			}
+			return;
+		}
+		lb = page_pin(db, lp);
+		if (lb == NULL)
+		{
+			if (vfy_first(r))
+			{
+				(void)snprintf(r->first_error, sizeof r->first_error,
+				               "symbol %" PRIu64 ": leaf page %" PRIu32 " unreadable", symbol, lp);
+			}
+			return;
+		}
+		h = (const leaf_header*)lb;
+		verify_leaf(lb, lp, symbol, &root, prev_leaf, &have_prev, &prev_time, &prev_seq, r);
+		if (leaf_count(lb) != 0)
+		{
+			if (h->min_time < seen_min)
+			{
+				seen_min = h->min_time;
+			}
+			if (h->max_time > seen_max)
+			{
+				seen_max = h->max_time;
+			}
+		}
+		records += leaf_count(lb);
+		leaves += 1;
+		prev_leaf = lp;
+		last_leaf = lp;
+		next = h->next_leaf;
+		page_unpin(db, lp);
+		lp = next;
+	}
+	if (leaves != root.leaf_count && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "symbol %" PRIu64 ": walked %" PRIu64 " leaves, root says %" PRIu64, symbol, leaves,
+		               root.leaf_count);
+	}
+	if (records != root.record_count && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "symbol %" PRIu64 ": counted %" PRIu64 " records, root says %" PRIu64, symbol, records,
+		               root.record_count);
+	}
+	if (last_leaf != root.last_leaf && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "symbol %" PRIu64 ": chain ends at %" PRIu32 ", root says %" PRIu32, symbol, last_leaf,
+		               root.last_leaf);
+	}
+	if (records != 0 && (root.min_time != seen_min || root.max_time != seen_max) && vfy_first(r))
+	{
+		(void)snprintf(r->first_error, sizeof r->first_error,
+		               "symbol %" PRIu64 ": root range %" PRIu64 "..%" PRIu64 ", leaves %" PRIu64 "..%" PRIu64, symbol,
+		               root.min_time, root.max_time, seen_min, seen_max);
+	}
+	verify_index(db, symbol, &root, limit, r);
 	r->leaves += leaves;
 	r->records += records;
 	r->symbols += 1;
 }
 
-CandleDB_Status candledb_verify(CandleDB* db, CandleDB_VerifyReport* out)
+static dd_status verify(cdb_db* db, cdb_verify_report* out)
 {
-	if (!db || !out) return CANDLEDB_INVAL;
-	memset(out, 0, sizeof(*out));
-
-	if (file_lock(db, false) != CANDLEDB_OK) return CANDLEDB_ERROR;
-	if (db_refresh_meta(db) != CANDLEDB_OK)
+	const meta_page* m;
+	uint64_t total_pages;
+	uint64_t fl_pages = 0;
+	uint32_t fl;
+	uint32_t pg;
+	dd_status s = read_begin(db);
+	if (s != DD_OK)
 	{
-		file_unlock(db);
-		return CANDLEDB_CORRUPT;
+		return s;
 	}
-
-	const MetaPage* m = &db->meta_buf[db->active_meta];
-	uint64_t total_pages = m->total_pages_allocated;
-
-	for (uint32_t pg = CANDLEDB_SYMDIR_START; pg < CANDLEDB_SYMDIR_START + CANDLEDB_SYMDIR_PAGES; pg++)
+	m = meta_active(db);
+	total_pages = m->total_pages;
+	for (pg = CDB_SYMDIR_START; pg < (uint32_t)(CDB_SYMDIR_START + CDB_SYMDIR_PAGES); ++pg)
 	{
-		uint8_t* bytes = page_pin(db, pg);
-		if (!bytes)
+		uint32_t i;
+		for (i = 0; i < (uint32_t)SYMDIR_SLOTS_PER_PAGE; ++i)
 		{
-			vfy_err(out, "symbol directory page %u unreadable", pg);
-			continue;
-		}
-		SymDirSlot slots[1];
-		for (uint32_t i = 0; i < SYMDIR_SLOTS_PER_PAGE; i++)
-		{
-			slots[0] = ((const SymDirSlot*)bytes)[i];
-			if (!symdir_slot_live(&slots[0])) continue;
-			if (slots[0].root_page < CANDLEDB_RESERVED_PAGES || slots[0].root_page >= total_pages)
+			const uint8_t* bytes = symdir_pin(db, pg);
+			symdir_slot slot;
+			if (bytes == NULL)
 			{
-				vfy_err(out, "symbol %llu: root page %u out of range", (unsigned long long)slots[0].symbol,
-				        slots[0].root_page);
-				continue;
-			}
-			page_unpin(db, pg);
-			verify_symbol(db, slots[0].symbol, slots[0].root_page, out);
-			bytes = page_pin(db, pg);
-			if (!bytes)
-			{
-				vfy_err(out, "symbol directory page %u unreadable", pg);
+				if (vfy_first(out))
+				{
+					(void)snprintf(out->first_error, sizeof out->first_error,
+					               "symbol directory page %" PRIu32 " unreadable", pg);
+				}
 				break;
 			}
+			memcpy(&slot, bytes + (size_t)i * sizeof(symdir_slot), sizeof slot);
+			page_unpin(db, pg);
+			if (!symdir_slot_live(&slot))
+			{
+				continue;
+			}
+			if (slot.root_page < (uint32_t)CDB_RESERVED_PAGES || slot.root_page >= total_pages)
+			{
+				if (vfy_first(out))
+				{
+					(void)snprintf(out->first_error, sizeof out->first_error,
+					               "symbol %" PRIu64 ": root page %" PRIu32 " out of range", slot.symbol,
+					               slot.root_page);
+				}
+				continue;
+			}
+			verify_symbol(db, slot.symbol, slot.root_page, out);
 		}
-		if (bytes) page_unpin(db, pg);
 	}
-
-	/* A corrupt free list would hand the same page out twice, so walk it. */
-	uint32_t fl = m->freelist_head;
-	uint64_t fl_pages = 0;
-	while (fl != CANDLEDB_INVALID_PAGE)
+	/* A damaged free list would hand one page out twice, so it is walked too. */
+	fl = m->freelist_head;
+	while (fl != CDB_INVALID_PAGE)
 	{
-		if (fl_pages++ > total_pages)
+		const uint8_t* fb;
+		const freelist_header* fp;
+		uint32_t next;
+		fl_pages += 1;
+		if (fl_pages > total_pages)
 		{
-			vfy_err(out, "free list longer than the file (cycle?)");
+			if (vfy_first(out))
+			{
+				(void)snprintf(out->first_error, sizeof out->first_error, "free list longer than the file (cycle?)");
+			}
 			break;
 		}
-		uint8_t* fb = page_pin(db, fl);
-		if (!fb)
+		if (fl < (uint32_t)CDB_RESERVED_PAGES || fl >= total_pages)
 		{
-			vfy_err(out, "free list page %u unreadable", fl);
+			if (vfy_first(out))
+			{
+				(void)snprintf(out->first_error, sizeof out->first_error, "free list page %" PRIu32 " out of range",
+				               fl);
+			}
 			break;
 		}
-		FreelistPage* fp = (FreelistPage*)fb;
-		if (fp->count > FREELIST_CAPACITY) vfy_err(out, "free list page %u: count %u exceeds capacity", fl, fp->count);
-		else out->free_pages += fp->count;
-		uint32_t nx = fp->next_page;
+		fb = page_pin(db, fl);
+		if (fb == NULL)
+		{
+			if (vfy_first(out))
+			{
+				(void)snprintf(out->first_error, sizeof out->first_error, "free list page %" PRIu32 " unreadable", fl);
+			}
+			break;
+		}
+		fp = (const freelist_header*)fb;
+		if (fp->count > FREELIST_CAPACITY)
+		{
+			if (vfy_first(out))
+			{
+				(void)snprintf(out->first_error, sizeof out->first_error,
+				               "free list page %" PRIu32 ": count %" PRIu32 " exceeds capacity", fl, fp->count);
+			}
+		}
+		else
+		{
+			uint32_t i;
+			out->free_pages += fp->count;
+			for (i = 0; i < fp->count; ++i)
+			{
+				uint32_t entry = get_u32(fb + sizeof(freelist_header) + (size_t)4 * i);
+				if ((entry < (uint32_t)CDB_RESERVED_PAGES || entry >= total_pages) && vfy_first(out))
+				{
+					(void)snprintf(out->first_error, sizeof out->first_error,
+					               "free list page %" PRIu32 " entry %" PRIu32 ": page %" PRIu32 " out of range", fl, i,
+					               entry);
+				}
+			}
+		}
+		next = fp->next_page;
 		page_unpin(db, fl);
-		fl = nx;
+		fl = next;
 	}
-	out->free_pages += fl_pages; /* the list pages are themselves free space */
-
+	out->free_pages += fl_pages; /* the list's own pages are free space too */
 	file_unlock(db);
-	return out->errors ? CANDLEDB_CORRUPT : CANDLEDB_OK;
+	return out->errors != 0 ? DD_MALFORMED : DD_OK;
 }
 
-void candledb_stats(CandleDB* db, CandleDB_Stats* out)
+dd_status cdb_verify(cdb_db* db, cdb_verify_report* out, dd_error* error)
 {
-	if (!db || !out) return;
-	memset(out, 0, sizeof(*out));
-	MetaPage* m = &db->meta_buf[db->active_meta];
-	out->total_pages = m->total_pages_allocated;
+	uint64_t gen;
+	dd_status s;
+	if (db == NULL || out == NULL)
+	{
+		return fail_text(error, DD_INVALID_ARGUMENT, "a verify needs a store and a report");
+	}
+	memset(out, 0, sizeof *out);
+	gen = db->err_gen;
+	s = verify(db, out);
+	if (s == DD_MALFORMED && db->err_gen == gen)
+	{
+		(void)note(db, DD_MALFORMED, CDB_INVALID_PAGE, 0, out->first_error);
+	}
+	return finish(db, gen, s, error);
+}
+
+void cdb_stats_get(cdb_db* db, cdb_stats* out)
+{
+	const meta_page* m;
+	uint32_t fl;
+	uint32_t i;
+	if (db == NULL || out == NULL)
+	{
+		return;
+	}
+	memset(out, 0, sizeof *out);
+	m = meta_active(db);
+	out->total_pages = m->total_pages;
 	out->txn_id = m->txn_id;
 	out->cache_capacity = db->cache_capacity;
 	out->cache_hits = db->cache_hits;
 	out->cache_misses = db->cache_misses;
 	out->cache_spills = db->cache_spills;
 	out->symbol_count = m->symbol_count;
-	for (uint32_t i = 0; i < db->cache_capacity; i++)
-		if (db->slots[i].valid) out->cache_used++;
-
-	/* Best effort: a bad chain reports what it managed to walk rather than
-	 * failing a diagnostic call. */
-	for (uint32_t fl = m->freelist_head; fl != CANDLEDB_INVALID_PAGE;)
+	for (i = 0; i < db->cache_capacity; ++i)
 	{
-		if (out->free_pages > out->total_pages) break;
-		uint8_t* fb = page_pin(db, fl);
-		if (!fb) break;
-		FreelistPage* fp = (FreelistPage*)fb;
-		uint32_t nx = fp->next_page;
-		if (fp->count <= FREELIST_CAPACITY) out->free_pages += fp->count;
-		out->free_pages++; /* the list page is free space too */
+		if (db->slots[i].valid)
+		{
+			out->cache_used += 1;
+		}
+	}
+	/* Best effort: a damaged chain reports what was walked rather than failing a diagnostic. */
+	fl = m->freelist_head;
+	while (fl != CDB_INVALID_PAGE && out->free_pages <= out->total_pages)
+	{
+		const uint8_t* fb = page_pin(db, fl);
+		const freelist_header* fp;
+		uint32_t next;
+		if (fb == NULL)
+		{
+			break;
+		}
+		fp = (const freelist_header*)fb;
+		next = fp->next_page;
+		if (fp->count <= FREELIST_CAPACITY)
+		{
+			out->free_pages += fp->count;
+		}
+		out->free_pages += 1; /* the list page is free space too */
 		page_unpin(db, fl);
-		fl = nx;
+		fl = next;
 	}
 }
 
-/*============================================================================
- * Internal structural audit (candledb_internal.h)
- *
- * candledb_verify walks the file; this walks what never reaches it. A leaked
- * pin or a stale hash entry is invisible on disk and surfaces much later as
- * an unrelated CANDLEDB_FULL, so it is worth checking at the moment it
- * happens rather than at the moment it hurts.
- *============================================================================*/
+/* ---- The structural audit (cdb_base.h) ---------------------------------------------------------------------- */
 
-int candledb_internal_check(CandleDB* db, char* msg, size_t msg_len)
+/* cdb_verify walks the file; this walks what never reaches it. A leaked pin or a stale hash entry is invisible on
+   disk and surfaces much later as an unrelated DD_LIMIT, so it is worth catching when it happens. */
+
+/* Counts a problem; true for the first, whose words the caller then writes. */
+static bool audit_first(uint32_t* problems)
 {
-	if (msg && msg_len) msg[0] = 0;
-	if (!db)
+	*problems += 1;
+	return *problems == 1;
+}
+
+uint32_t cdb_debug_check(const cdb_db* db, dd_error* first)
+{
+	uint32_t problems = 0;
+	uint32_t valid = 0;
+	uint32_t entries = 0;
+	uint32_t i;
+	char text[192];
+	text[0] = '\0';
+	if (db == NULL)
 	{
-		if (msg && msg_len) snprintf(msg, msg_len, "null handle");
+		if (first != NULL)
+		{
+			(void)fail_text(first, DD_INVALID_ARGUMENT, "null handle");
+		}
 		return 1;
 	}
-
-	int problems = 0;
-	char first[192];
-	first[0] = 0;
-
-#define AUDIT_ERR(...)                                                                                                 \
-	do                                                                                                                 \
-	{                                                                                                                  \
-		if (problems == 0) snprintf(first, sizeof(first), __VA_ARGS__);                                                \
-		problems++;                                                                                                    \
-	} while (0)
-
-	if (db->in_txn) AUDIT_ERR("transaction still in flight");
-	if (db->io == NULL) AUDIT_ERR("no I/O table installed");
-
-	uint32_t valid = 0;
-	for (uint32_t i = 0; i < db->cache_capacity; i++)
+	if (db->in_txn && audit_first(&problems))
 	{
-		const CacheSlot* s = &db->slots[i];
+		(void)snprintf(text, sizeof text, "a transaction is still in flight");
+	}
+	for (i = 0; i < db->cache_capacity; ++i)
+	{
+		const cache_slot* s = &db->slots[i];
+		uint32_t h;
 		if (!s->valid)
 		{
-			if (s->page_id != CANDLEDB_INVALID_PAGE) AUDIT_ERR("slot %u: free but still holds page %u", i, s->page_id);
-			if (s->pin_count != 0) AUDIT_ERR("slot %u: free but pinned %u times", i, s->pin_count);
+			if (s->page_id != CDB_INVALID_PAGE && audit_first(&problems))
+			{
+				(void)snprintf(text, sizeof text, "slot %" PRIu32 ": free but still holds page %" PRIu32, i,
+				               s->page_id);
+			}
+			if (s->pin_count != 0 && audit_first(&problems))
+			{
+				(void)snprintf(text, sizeof text, "slot %" PRIu32 ": free but pinned %" PRIu32 " times", i,
+				               s->pin_count);
+			}
 			continue;
 		}
-		valid++;
-		if (s->page_id == CANDLEDB_INVALID_PAGE) AUDIT_ERR("slot %u: valid with no page id", i);
-		if (s->pin_count != 0) AUDIT_ERR("slot %u: page %u still pinned %u times", i, s->page_id, s->pin_count);
-		if (s->dirty) AUDIT_ERR("slot %u: page %u dirty outside a transaction", i, s->page_id);
-		if (s->fresh) AUDIT_ERR("slot %u: page %u marked fresh outside a transaction", i, s->page_id);
-
-		uint32_t h = ht_probe(db, s->page_id);
-		if (db->ht[h] == HT_EMPTY) AUDIT_ERR("slot %u: page %u missing from the hash table", i, s->page_id);
-		else if (db->ht[h] != i) AUDIT_ERR("page %u maps to slot %u, not %u", s->page_id, db->ht[h], i);
+		valid += 1;
+		if (s->page_id == CDB_INVALID_PAGE && audit_first(&problems))
+		{
+			(void)snprintf(text, sizeof text, "slot %" PRIu32 ": valid with no page id", i);
+		}
+		if (s->pin_count != 0 && audit_first(&problems))
+		{
+			(void)snprintf(text, sizeof text, "slot %" PRIu32 ": page %" PRIu32 " still pinned %" PRIu32 " times", i,
+			               s->page_id, s->pin_count);
+		}
+		if (s->dirty && audit_first(&problems))
+		{
+			(void)snprintf(text, sizeof text, "slot %" PRIu32 ": page %" PRIu32 " dirty outside a transaction", i,
+			               s->page_id);
+		}
+		if (s->fresh && audit_first(&problems))
+		{
+			(void)snprintf(text, sizeof text, "slot %" PRIu32 ": page %" PRIu32 " fresh outside a transaction", i,
+			               s->page_id);
+		}
+		h = ht_probe(db, s->page_id);
+		if (db->ht[h] == HT_EMPTY)
+		{
+			if (audit_first(&problems))
+			{
+				(void)snprintf(text, sizeof text, "slot %" PRIu32 ": page %" PRIu32 " missing from the hash table", i,
+				               s->page_id);
+			}
+		}
+		else if (db->ht[h] != i && audit_first(&problems))
+		{
+			(void)snprintf(text, sizeof text, "page %" PRIu32 " maps to slot %" PRIu32 ", not %" PRIu32, s->page_id,
+			               db->ht[h], i);
+		}
 	}
-
-	uint32_t entries = 0;
-	for (uint32_t i = 0; i <= db->ht_mask; i++)
+	for (i = 0; i <= db->ht_mask; ++i)
 	{
-		if (db->ht[i] == HT_EMPTY) continue;
-		entries++;
 		uint32_t s = db->ht[i];
+		if (s == HT_EMPTY)
+		{
+			continue;
+		}
+		entries += 1;
 		if (s >= db->cache_capacity)
 		{
-			AUDIT_ERR("hash entry %u: slot %u out of range", i, s);
+			if (audit_first(&problems))
+			{
+				(void)snprintf(text, sizeof text, "hash entry %" PRIu32 ": slot %" PRIu32 " out of range", i, s);
+			}
 			continue;
 		}
-		if (!db->slots[s].valid) AUDIT_ERR("hash entry %u points at free slot %u", i, s);
+		if (!db->slots[s].valid && audit_first(&problems))
+		{
+			(void)snprintf(text, sizeof text, "hash entry %" PRIu32 " points at free slot %" PRIu32, i, s);
+		}
 	}
-	if (entries != valid) AUDIT_ERR("hash table holds %u entries for %u cached pages", entries, valid);
-
-#undef AUDIT_ERR
-
-	if (msg && msg_len && problems) snprintf(msg, msg_len, "%s", first);
+	if (entries != valid && audit_first(&problems))
+	{
+		(void)snprintf(text, sizeof text, "the hash table holds %" PRIu32 " entries for %" PRIu32 " cached pages",
+		               entries, valid);
+	}
+	if (problems != 0 && first != NULL)
+	{
+		(void)fail_text(first, DD_INVALID_ARGUMENT, text);
+	}
 	return problems;
 }
