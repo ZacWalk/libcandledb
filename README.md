@@ -56,7 +56,7 @@ Use `.\dd.ps1` on Windows or `./dd` on Linux:
 | `test` | Debug and Release suites, including the quickstart, cache audit, and small-cache runs |
 | `asan` | AddressSanitizer; also UndefinedBehaviorSanitizer on Linux |
 
-CI runs `test` and `asan` on Windows and Ubuntu. For performance figures from your own build, run
+CI runs `test-release` on Windows and Ubuntu; run `asan` yourself. For performance figures from your own build, run
 `test-release -R candledb-basic -V` and look for `basic.large_dataset`.
 
 ## Documentation

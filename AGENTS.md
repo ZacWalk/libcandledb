@@ -81,12 +81,13 @@ under `build\x64-windows\<config>\tests`.
 
 1. Build: `.\dd.ps1 build`. Warnings are errors.
 2. Test what the change touches: `.\dd.ps1 test-debug -R candledb-<suite>`; then `.\dd.ps1 test`.
-3. Sanitizers: `.\dd.ps1 asan`.
+3. Sanitizers, which CI does not run: `.\dd.ps1 asan`, and `./dd asan` on Linux or in WSL.
 4. Format: `.\dd.ps1 fmt`.
 5. Analysis, for a change to `src`: `pwsh ..\tools\analyze.ps1 -Project libcandledb` after a debug build.
 6. Build and test price-app, which builds this checkout as its sibling
    ([what depends on what](../dd/docs/workspace.md#what-depends-on-what)): `..\price-app\dd.ps1 test`.
-7. Report the commands you ran, what failed, and the platforms you did not check; CI runs Windows and Linux.
+7. Report the commands you ran, what failed, and the platforms you did not check; CI tests Release on Windows
+   and Linux.
 
 ## Documents
 
