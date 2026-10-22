@@ -42,7 +42,7 @@ if (-not @($attributes | Where-Object { $_ -match '^/dd\.ps1 -text(?: |$)' }).Co
 
 $manifest = Import-PowerShellDataFile (Join-Path $root 'dd.psd1')
 $presets = Get-Content (Join-Path $root 'CMakePresets.json') -Raw | ConvertFrom-Json -AsHashtable
-if ($manifest.project.type -ne 'library' -or $manifest.project.'default-target' -ne 'test_spike_db' -or
+if ($manifest.project.type -ne 'library' -or $manifest.project.'default-target' -ne 'test_candledb' -or
     $manifest.dependencies.owner -ne 'application') {
     throw 'Expected a CMake-owned library with the existing test CLI as default.'
 }
@@ -60,29 +60,29 @@ foreach ($platform in @('x64-windows', 'x64-linux')) {
     }
 }
 $metadata = (Invoke-Driver @('targets')).data
-if ($metadata.targets.Count -ne 2 -or $metadata.defaultTarget -ne 'test_spike_db') { throw 'Expected two native targets.' }
-foreach ($id in @('spike_db', 'test_spike_db')) {
+if ($metadata.targets.Count -ne 2 -or $metadata.defaultTarget -ne 'test_candledb') { throw 'Expected two native targets.' }
+foreach ($id in @('candledb', 'test_candledb')) {
     $target = @($metadata.targets | Where-Object id -eq $id)
-    $expectedKind = if ($id -eq 'spike_db') { 'library' } else { 'cli' }
+    $expectedKind = if ($id -eq 'candledb') { 'library' } else { 'cli' }
     if ($target.Count -ne 1 -or $target[0].kind -ne $expectedKind -or $target[0].cmakeTarget -ne $id -or
-        $target[0].runnable -ne ($id -eq 'test_spike_db') -or $target[0].testLabel -ne 'spike_db') {
+        $target[0].runnable -ne ($id -eq 'test_candledb') -or $target[0].testLabel -ne 'candledb') {
         throw "Incorrect target metadata for $id."
     }
 }
-$library = $manifest.targets | Where-Object id -eq 'spike_db'
+$library = $manifest.targets | Where-Object id -eq 'candledb'
 foreach ($config in @('debug', 'release')) {
-    if ($library["$config-path"] -ne "build/{platform}/$config/{libprefix}spike_db{lib}") {
+    if ($library["$config-path"] -ne "build/{platform}/$config/{libprefix}candledb{lib}") {
         throw 'Archive paths must expand correctly for both MSVC and GCC.'
     }
 }
 foreach ($verb in @('run', 'launch')) {
-    $refusal = Invoke-Driver @($verb, 'spike_db') 2
+    $refusal = Invoke-Driver @($verb, 'candledb') 2
     if (($refusal.errors -join ' ') -notmatch 'library.*no executable') { throw 'Library execution must fail before building.' }
 }
 
 $commands = (Invoke-Driver @('commands')).data.commands
 if (Compare-Object @('all', 'asan', 'audit', 'check', 'lowmem') @($commands.name | Sort-Object)) {
-    throw 'Expected all SpikeDB verification commands.'
+    throw 'Expected all libcandledb verification commands.'
 }
 foreach ($command in $commands) {
     if (-not $command.scriptExists -or $command.effects -ne 'write' -or -not $command.supportsDryRun) {
@@ -105,10 +105,10 @@ foreach ($arch in @('AVX2', 'AVX512')) {
                 $entry.directory -ne "build/$platform/variants/$variant/$($config.ToLowerInvariant())" -or
                 $entry.configuration -ne $config.ToLowerInvariant()) { throw 'Variant paths must isolate platform, configuration and architecture.' }
             $expected = @{
-                SPIKEDB_AVX512 = $(if ($arch -eq 'AVX512') { 'ON' } else { 'OFF' })
-                SPIKEDB_AUDIT = $(if ($i -eq 1) { 'ON' } else { 'OFF' })
-                SPIKEDB_SANITIZE = $(if ($i -eq 4) { 'ON' } else { 'OFF' })
-                SPIKEDB_TEST_CACHE = $(if ($i -eq 2) { '16' } elseif ($i -eq 3) { '32' } else { '' })
+                CANDLEDB_AVX512 = $(if ($arch -eq 'AVX512') { 'ON' } else { 'OFF' })
+                CANDLEDB_AUDIT = $(if ($i -eq 1) { 'ON' } else { 'OFF' })
+                CANDLEDB_SANITIZE = $(if ($i -eq 4) { 'ON' } else { 'OFF' })
+                CANDLEDB_TEST_CACHE = $(if ($i -eq 2) { '16' } elseif ($i -eq 3) { '32' } else { '' })
             }
             foreach ($key in $expected.Keys) {
                 if ($entry.cache[$key] -ne $expected[$key]) { throw "Wrong $key for $variant." }
@@ -141,7 +141,7 @@ foreach ($required in @('  push:', '  pull_request:', '  workflow_dispatch:', 'c
     'if: failure()', 'tmp/**/dd-ctest-*.xml', 'build/**/Testing/Temporary/*.log')) {
     if (-not $workflow.Contains($required)) { throw "CI contract missing: $required" }
 }
-$badge = 'https://github.com/ZacWalk/spike-db/actions/workflows/ci.yml'
+$badge = 'https://github.com/ZacWalk/libcandledb/actions/workflows/ci.yml'
 if (-not (Get-Content (Join-Path $root 'README.md') -Raw).Contains("($badge/badge.svg)]($badge)")) {
     throw 'README badge must target this repository and workflow'
 }

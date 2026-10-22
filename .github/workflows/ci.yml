@@ -49,7 +49,7 @@ jobs:
         run: pwsh -NoProfile -File dd.ps1 audit --yes --non-interactive
 
       # A leaked page pin is invisible at the default 32 MiB cache and
-      # surfaces as SPIKEDB_FULL once the clock sweep runs out of victims.
+      # surfaces as CANDLEDB_FULL once the clock sweep runs out of victims.
       - name: Low-memory passes
         run: pwsh -NoProfile -File dd.ps1 lowmem --yes --non-interactive
 
@@ -68,7 +68,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: spike-db-${{ runner.os }}-diagnostics
+          name: libcandledb-${{ runner.os }}-diagnostics
           path: |
             tmp/**/dd-logs/*.log
             tmp/**/dd-ctest-*.xml

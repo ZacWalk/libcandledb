@@ -1,8 +1,8 @@
-# SpikeDB
+# libcandledb
 
-[![CI](https://github.com/ZacWalk/spike-db/actions/workflows/ci.yml/badge.svg)](https://github.com/ZacWalk/spike-db/actions/workflows/ci.yml)
+[![CI](https://github.com/ZacWalk/libcandledb/actions/workflows/ci.yml/badge.svg)](https://github.com/ZacWalk/libcandledb/actions/workflows/ci.yml)
 
-![SpikeDB architecture](spikedb-diagram.png)
+![Architecture, drawn for v5 under the former name SpikeDB](spikedb-diagram.png)
 
 A single-file, embeddable, append-dominant time-series store for financial
 market data. Composite primary key `(symbol_u64, time_u64, seq_u32)`,
@@ -17,7 +17,7 @@ dashboards).
 
 ---
 
-## Why SpikeDB?
+## Why libcandledb?
 
 Financial tick / candle data has a very specific shape that general-purpose
 KV stores handle poorly:
@@ -53,43 +53,43 @@ strategies against a continuously-updated copy in production.
 ## Quick example
 
 ```c
-#include "spike_db.h"
+#include "candledb.h"
 
-SpikeDB* db;
-spike_db_open(&db, "ticks.spdb", /* cache pages 64 KB */ 1024, 0);
+CandleDB* db;
+candledb_open(&db, "ticks.spdb", /* cache pages 64 KB */ 1024, 0);
 
 /* Ingest a batch of ticks atomically */
-SpikeDB_Batch* b = spike_db_batch_create();
+CandleDB_Batch* b = candledb_batch_create();
 for (int i = 0; i < n_ticks; i++) {
-    spike_db_batch_put(b, ticks[i].symbol, ticks[i].time_ns,
+    candledb_batch_put(b, ticks[i].symbol, ticks[i].time_ns,
                        &ticks[i].payload, sizeof(ticks[i].payload));
 }
-spike_db_write(db, b);   /* atomic; either all commit or none */
-spike_db_batch_destroy(b);
+candledb_write(db, b);   /* atomic; either all commit or none */
+candledb_batch_destroy(b);
 
 /* "Anything new since I last looked?" — single page read, no I/O */
 uint64_t latest;
-spike_db_max_time(db, BTCUSDT, &latest);
+candledb_max_time(db, BTCUSDT, &latest);
 
 /* Point-in-time: what was the last trade as of the bar close? */
 void* v; size_t vlen; uint64_t as_of_t;
-if (spike_db_get_le(db, BTCUSDT, bar_close_ns, &as_of_t, NULL, &v, &vlen) == SPIKEDB_OK) {
+if (candledb_get_le(db, BTCUSDT, bar_close_ns, &as_of_t, NULL, &v, &vlen) == CANDLEDB_OK) {
     mark_to_market(v, vlen);
-    spike_db_free(v);
+    candledb_free(v);
 }
 
 /* Stream the latest 60 seconds */
-SpikeDB_Iter* it = spike_db_scan(db, BTCUSDT,
-                                 latest - 60ULL * 1000000000ULL, latest);
+CandleDB_Iter* it = candledb_scan(db, BTCUSDT,
+                                  latest - 60ULL * 1000000000ULL, latest);
 uint64_t t;
 const void* val;
 size_t len;
-while (spike_db_iter_next(it, &t, &val, &len)) {
+while (candledb_iter_next(it, &t, &val, &len)) {
     process_tick(t, val, len);
 }
-spike_db_iter_close(it);
+candledb_iter_close(it);
 
-spike_db_close(db);
+candledb_close(db);
 ```
 
 ---
@@ -125,7 +125,7 @@ spike_db_close(db);
   interrupted *mid-flush* is not yet atomic.
 - **Every page is checksummed** (CRC-32C in a 4-byte trailer), so a torn
   or bit-rotted page is rejected on read instead of returning a wrong
-  price. `spike_db_verify` walks the whole file for structural damage.
+  price. `candledb_verify` walks the whole file for structural damage.
 - **Multi-process safe** via an OS file range lock — shared for readers,
   exclusive for writers. Scans read a chunk at a time and can drop the
   lock in between, so an hours-long reader does not stall the ingester.
@@ -140,182 +140,182 @@ internals, rationale, and known gaps — are in
 
 ```c
 /* open / close */
-SpikeDB_Status spike_db_open (SpikeDB** out, const char* path,
-                              uint32_t cache_pages_64k, uint32_t flags);
-void           spike_db_close(SpikeDB* db);
+CandleDB_Status candledb_open (CandleDB** out, const char* path,
+                               uint32_t cache_pages_64k, uint32_t flags);
+void            candledb_close(CandleDB* db);
 
 /* point lookup */
-SpikeDB_Status spike_db_get    (SpikeDB* db, uint64_t symbol, uint64_t time,
-                                void** value_out, size_t* len_out);
-SpikeDB_Status spike_db_get_seq(SpikeDB* db, uint64_t symbol, uint64_t time,
-                                uint32_t seq,
-                                void** value_out, size_t* len_out);
+CandleDB_Status candledb_get    (CandleDB* db, uint64_t symbol, uint64_t time,
+                                 void** value_out, size_t* len_out);
+CandleDB_Status candledb_get_seq(CandleDB* db, uint64_t symbol, uint64_t time,
+                                 uint32_t seq,
+                                 void** value_out, size_t* len_out);
 /* as-of: latest record at or before `time`; get_ge is the mirror image */
-SpikeDB_Status spike_db_get_le (SpikeDB* db, uint64_t symbol, uint64_t time,
-                                uint64_t* time_out, uint32_t* seq_out,
-                                void** value_out, size_t* len_out);
-SpikeDB_Status spike_db_get_ge (SpikeDB* db, uint64_t symbol, uint64_t time,
-                                uint64_t* time_out, uint32_t* seq_out,
-                                void** value_out, size_t* len_out);
-void           spike_db_free   (void* ptr);
+CandleDB_Status candledb_get_le (CandleDB* db, uint64_t symbol, uint64_t time,
+                                 uint64_t* time_out, uint32_t* seq_out,
+                                 void** value_out, size_t* len_out);
+CandleDB_Status candledb_get_ge (CandleDB* db, uint64_t symbol, uint64_t time,
+                                 uint64_t* time_out, uint32_t* seq_out,
+                                 void** value_out, size_t* len_out);
+void            candledb_free   (void* ptr);
 
 /* atomic batch */
-SpikeDB_Batch* spike_db_batch_create (void);
-void           spike_db_batch_destroy(SpikeDB_Batch* b);
-void           spike_db_batch_clear  (SpikeDB_Batch* b);
-size_t         spike_db_batch_count  (const SpikeDB_Batch* b);
-SpikeDB_Status spike_db_batch_put    (SpikeDB_Batch* b,
-                                      uint64_t symbol, uint64_t time,
-                                      const void* value, size_t len);
-SpikeDB_Status spike_db_batch_put_seq(SpikeDB_Batch* b,
-                                      uint64_t symbol, uint64_t time,
-                                      uint32_t seq,
-                                      const void* value, size_t len);
-/* SPIKEDB_PUT_OVERWRITE replaces instead of rejecting (restatements,
-   busted trades, idempotent replay) */
-SpikeDB_Status spike_db_batch_put_ex (SpikeDB_Batch* b,
-                                      uint64_t symbol, uint64_t time,
-                                      uint32_t seq,
-                                      const void* value, size_t len,
-                                      uint32_t flags);
-SpikeDB_Status spike_db_batch_del    (SpikeDB_Batch* b, uint64_t symbol,
-                                      uint64_t time, uint32_t seq);
-/* ingest cursor, committed in the same transaction as the data */
-SpikeDB_Status spike_db_batch_put_meta(SpikeDB_Batch* b, const char* key,
+CandleDB_Batch* candledb_batch_create (void);
+void            candledb_batch_destroy(CandleDB_Batch* b);
+void            candledb_batch_clear  (CandleDB_Batch* b);
+size_t          candledb_batch_count  (const CandleDB_Batch* b);
+CandleDB_Status candledb_batch_put    (CandleDB_Batch* b,
+                                       uint64_t symbol, uint64_t time,
                                        const void* value, size_t len);
-SpikeDB_Status spike_db_get_meta      (SpikeDB* db, const char* key,
-                                       void** value_out, size_t* len_out);
-SpikeDB_Status spike_db_write        (SpikeDB* db, SpikeDB_Batch* b);
-/* SPIKEDB_WRITE_NOSYNC: ordered and atomic, durable to the OS not the platter */
-SpikeDB_Status spike_db_write_ex     (SpikeDB* db, SpikeDB_Batch* b,
-                                      uint32_t flags);
+CandleDB_Status candledb_batch_put_seq(CandleDB_Batch* b,
+                                       uint64_t symbol, uint64_t time,
+                                       uint32_t seq,
+                                       const void* value, size_t len);
+/* CANDLEDB_PUT_OVERWRITE replaces instead of rejecting (restatements,
+   busted trades, idempotent replay) */
+CandleDB_Status candledb_batch_put_ex (CandleDB_Batch* b,
+                                       uint64_t symbol, uint64_t time,
+                                       uint32_t seq,
+                                       const void* value, size_t len,
+                                       uint32_t flags);
+CandleDB_Status candledb_batch_del    (CandleDB_Batch* b, uint64_t symbol,
+                                       uint64_t time, uint32_t seq);
+/* ingest cursor, committed in the same transaction as the data */
+CandleDB_Status candledb_batch_put_meta(CandleDB_Batch* b, const char* key,
+                                        const void* value, size_t len);
+CandleDB_Status candledb_get_meta      (CandleDB* db, const char* key,
+                                        void** value_out, size_t* len_out);
+CandleDB_Status candledb_write        (CandleDB* db, CandleDB_Batch* b);
+/* CANDLEDB_WRITE_NOSYNC: ordered and atomic, durable to the OS not the platter */
+CandleDB_Status candledb_write_ex     (CandleDB* db, CandleDB_Batch* b,
+                                       uint32_t flags);
 
 /* range scan */
-SpikeDB_Iter*  spike_db_scan         (SpikeDB* db, uint64_t symbol,
-                                      uint64_t time_lo, uint64_t time_hi);
-/* SPIKEDB_SCAN_NONBLOCKING: drop the reader lock between chunks so a long
+CandleDB_Iter*  candledb_scan         (CandleDB* db, uint64_t symbol,
+                                       uint64_t time_lo, uint64_t time_hi);
+/* CANDLEDB_SCAN_NONBLOCKING: drop the reader lock between chunks so a long
    scan never stalls the ingester (read-committed instead of stable)
-   SPIKEDB_SCAN_REVERSE: newest to oldest, for "the last N ticks" */
-SpikeDB_Iter*  spike_db_scan_ex      (SpikeDB* db, uint64_t symbol,
-                                      uint64_t time_lo, uint64_t time_hi,
-                                      uint32_t flags);
-bool           spike_db_iter_next    (SpikeDB_Iter* it, uint64_t* time_out,
-                                      const void** value_out, size_t* len_out);
-bool           spike_db_iter_next_seq(SpikeDB_Iter* it, uint64_t* time_out,
-                                      uint32_t* seq_out,
-                                      const void** value_out, size_t* len_out);
+   CANDLEDB_SCAN_REVERSE: newest to oldest, for "the last N ticks" */
+CandleDB_Iter*  candledb_scan_ex      (CandleDB* db, uint64_t symbol,
+                                       uint64_t time_lo, uint64_t time_hi,
+                                       uint32_t flags);
+bool            candledb_iter_next    (CandleDB_Iter* it, uint64_t* time_out,
+                                       const void** value_out, size_t* len_out);
+bool            candledb_iter_next_seq(CandleDB_Iter* it, uint64_t* time_out,
+                                       uint32_t* seq_out,
+                                       const void** value_out, size_t* len_out);
 /* bulk form for replay loops */
-size_t         spike_db_iter_next_batch(SpikeDB_Iter* it,
-                                        SpikeDB_Rec* out, size_t max);
+size_t          candledb_iter_next_batch(CandleDB_Iter* it,
+                                         CandleDB_Rec* out, size_t max);
 /* why iteration stopped: OK = end of range, else the page/I-O error */
-SpikeDB_Status spike_db_iter_status  (const SpikeDB_Iter* it);
-void           spike_db_iter_close   (SpikeDB_Iter* it);
-SpikeDB_Status spike_db_iter_seek    (SpikeDB_Iter* it, uint64_t time,
-                                      uint32_t seq);
+CandleDB_Status candledb_iter_status  (const CandleDB_Iter* it);
+void            candledb_iter_close   (CandleDB_Iter* it);
+CandleDB_Status candledb_iter_seek    (CandleDB_Iter* it, uint64_t time,
+                                       uint32_t seq);
 
 /* merged replay: several symbols as one time-ordered stream */
-SpikeDB_Iter*  spike_db_scan_multi     (SpikeDB* db,
-                                        const uint64_t* symbols, size_t count,
-                                        uint64_t time_lo, uint64_t time_hi,
-                                        uint32_t flags);
-bool           spike_db_iter_next_multi(SpikeDB_Iter* it, uint64_t* symbol_out,
-                                        uint64_t* time_out, uint32_t* seq_out,
-                                        const void** value_out, size_t* len_out);
+CandleDB_Iter*  candledb_scan_multi     (CandleDB* db,
+                                         const uint64_t* symbols, size_t count,
+                                         uint64_t time_lo, uint64_t time_hi,
+                                         uint32_t flags);
+bool            candledb_iter_next_multi(CandleDB_Iter* it, uint64_t* symbol_out,
+                                         uint64_t* time_out, uint32_t* seq_out,
+                                         const void** value_out, size_t* len_out);
 
 /* hot polling helpers (single cached page read each) */
-SpikeDB_Status spike_db_max_time(SpikeDB* db, uint64_t symbol, uint64_t* out);
-SpikeDB_Status spike_db_min_time(SpikeDB* db, uint64_t symbol, uint64_t* out);
-SpikeDB_Status spike_db_count   (SpikeDB* db, uint64_t symbol, uint64_t* out);
+CandleDB_Status candledb_max_time(CandleDB* db, uint64_t symbol, uint64_t* out);
+CandleDB_Status candledb_min_time(CandleDB* db, uint64_t symbol, uint64_t* out);
+CandleDB_Status candledb_count   (CandleDB* db, uint64_t symbol, uint64_t* out);
 /* all of the above in one lock acquisition */
-SpikeDB_Status spike_db_symbol_info(SpikeDB* db, uint64_t symbol,
-                                    SpikeDB_SymbolInfo* out);
+CandleDB_Status candledb_symbol_info(CandleDB* db, uint64_t symbol,
+                                     CandleDB_SymbolInfo* out);
 /* whole watchlist in one lock acquisition */
-SpikeDB_Status spike_db_max_times  (SpikeDB* db, const uint64_t* symbols,
-                                    uint64_t* times_out, size_t count);
+CandleDB_Status candledb_max_times  (CandleDB* db, const uint64_t* symbols,
+                                     uint64_t* times_out, size_t count);
 /* global change token: skip all per-symbol work when nothing committed */
-SpikeDB_Status spike_db_txn_id     (SpikeDB* db, uint64_t* out);
-SpikeDB_Status spike_db_list_symbols(SpikeDB* db, uint64_t* out, size_t cap,
-                                     size_t* count_out);
-
-/* retention and corrections */
-SpikeDB_Status spike_db_truncate_before(SpikeDB* db, uint64_t symbol,
-                                        uint64_t time_exclusive);
-SpikeDB_Status spike_db_delete_range   (SpikeDB* db, uint64_t symbol,
-                                        uint64_t time_lo, uint64_t time_hi);
-SpikeDB_Status spike_db_symbol_drop    (SpikeDB* db, uint64_t symbol);
-
-/* fixed-width symbols: columnar leaves, one memcpy per leaf on read */
-SpikeDB_Status spike_db_symbol_define(SpikeDB* db, uint64_t symbol,
-                                      uint32_t record_size);
-SpikeDB_Status spike_db_read_range   (SpikeDB* db, uint64_t symbol,
-                                      uint64_t time_lo, uint64_t time_hi,
-                                      void* dst, size_t dst_records,
+CandleDB_Status candledb_txn_id     (CandleDB* db, uint64_t* out);
+CandleDB_Status candledb_list_symbols(CandleDB* db, uint64_t* out, size_t cap,
                                       size_t* count_out);
 
+/* retention and corrections */
+CandleDB_Status candledb_truncate_before(CandleDB* db, uint64_t symbol,
+                                         uint64_t time_exclusive);
+CandleDB_Status candledb_delete_range   (CandleDB* db, uint64_t symbol,
+                                         uint64_t time_lo, uint64_t time_hi);
+CandleDB_Status candledb_symbol_drop    (CandleDB* db, uint64_t symbol);
+
+/* fixed-width symbols: columnar leaves, one memcpy per leaf on read */
+CandleDB_Status candledb_symbol_define(CandleDB* db, uint64_t symbol,
+                                       uint32_t record_size);
+CandleDB_Status candledb_read_range   (CandleDB* db, uint64_t symbol,
+                                       uint64_t time_lo, uint64_t time_hi,
+                                       void* dst, size_t dst_records,
+                                       size_t* count_out);
+
 /* operations */
-SpikeDB_Status spike_db_wait_for_txn(SpikeDB* db, uint64_t last_seen,
-                                     uint32_t timeout_ms, uint64_t* out);
-SpikeDB_Status spike_db_prefetch    (SpikeDB* db, uint64_t symbol,
-                                     uint64_t time_lo, uint64_t time_hi);
-SpikeDB_Status spike_db_backup      (SpikeDB* db, const char* dest_path);
-SpikeDB_Status spike_db_sync        (SpikeDB* db);
+CandleDB_Status candledb_wait_for_txn(CandleDB* db, uint64_t last_seen,
+                                      uint32_t timeout_ms, uint64_t* out);
+CandleDB_Status candledb_prefetch    (CandleDB* db, uint64_t symbol,
+                                      uint64_t time_lo, uint64_t time_hi);
+CandleDB_Status candledb_backup      (CandleDB* db, const char* dest_path);
+CandleDB_Status candledb_sync        (CandleDB* db);
 
 /* diagnostics */
-const char* spike_db_strerror  (SpikeDB_Status status);
-void        spike_db_last_error(SpikeDB* db, SpikeDB_Error* out);
-void        spike_db_stats     (SpikeDB* db, SpikeDB_Stats* out);
+const char* candledb_strerror  (CandleDB_Status status);
+void        candledb_last_error(CandleDB* db, CandleDB_Error* out);
+void        candledb_stats     (CandleDB* db, CandleDB_Stats* out);
 /* full structural check: leaf chains, ordering, counters, index, free list */
-SpikeDB_Status spike_db_verify (SpikeDB* db, SpikeDB_VerifyReport* out);
+CandleDB_Status candledb_verify (CandleDB* db, CandleDB_VerifyReport* out);
 ```
 
-**Return codes:** `SPIKEDB_OK` (0), `SPIKEDB_NOT_FOUND` (-1),
-`SPIKEDB_ERROR` (-2), `SPIKEDB_FULL` (-3), `SPIKEDB_CORRUPT` (-4),
-`SPIKEDB_INVAL` (-5).
+**Return codes:** `CANDLEDB_OK` (0), `CANDLEDB_NOT_FOUND` (-1),
+`CANDLEDB_ERROR` (-2), `CANDLEDB_FULL` (-3), `CANDLEDB_CORRUPT` (-4),
+`CANDLEDB_INVAL` (-5).
 
-**Open flags:** `SPIKEDB_OPEN_READONLY`.
+**Open flags:** `CANDLEDB_OPEN_READONLY`.
 
 **Semantics worth noting:**
 
 - `(symbol, time, seq)` is unique. Inserting the same triple twice
-  is rejected with `SPIKEDB_INVAL`; the entire offending batch is rolled
-  back atomically. `spike_db_batch_put` / `spike_db_get` imply `seq = 0`.
-  Use `spike_db_batch_put_ex` with `SPIKEDB_PUT_OVERWRITE` for
+  is rejected with `CANDLEDB_INVAL`; the entire offending batch is rolled
+  back atomically. `candledb_batch_put` / `candledb_get` imply `seq = 0`.
+  Use `candledb_batch_put_ex` with `CANDLEDB_PUT_OVERWRITE` for
   corrections and for idempotent replay after an ambiguous crash.
 - Deleting a key that is not present is a no-op, not an error.
 - Entries in one batch that touch the same key apply in submission
-  order, so with `SPIKEDB_PUT_OVERWRITE` the last one wins.
-- `spike_db_batch_put` accepts entries in any order. The engine sorts
+  order, so with `CANDLEDB_PUT_OVERWRITE` the last one wins.
+- `candledb_batch_put` accepts entries in any order. The engine sorts
   them by `(symbol, time, seq)` before applying.
-- `spike_db_write` does not clear the batch — call `spike_db_batch_clear`
+- `candledb_write` does not clear the batch — call `candledb_batch_clear`
   before reusing it.
-- The pointer returned in `*value_out` from `spike_db_iter_next` is owned
+- The pointer returned in `*value_out` from `candledb_iter_next` is owned
   by the iterator and is valid only until the next `iter_next` /
-  `iter_close` call. `spike_db_get` returns a `malloc`'d buffer that the
-  caller must release with `spike_db_free`.
-- `spike_db_scan` holds the shared reader lock for the iterator's whole
+  `iter_close` call. `candledb_get` returns a `malloc`'d buffer that the
+  caller must release with `candledb_free`.
+- `candledb_scan` holds the shared reader lock for the iterator's whole
   lifetime, so it blocks writers until closed — use it only for short
-  scans. `spike_db_scan_ex` with `SPIKEDB_SCAN_NONBLOCKING` releases the
+  scans. `candledb_scan_ex` with `CANDLEDB_SCAN_NONBLOCKING` releases the
   lock between chunks; the scan is then read-committed rather than a
   stable snapshot.
 - An iterator that hits a page it cannot read (failed checksum, I/O
-  error) stops there, so after `spike_db_iter_next` returns false check
-  `spike_db_iter_status`: `SPIKEDB_OK` means the range really ended.
-- A scan returns NULL only when it cannot start, and `spike_db_last_error`
-  says why: `SPIKEDB_INVAL` for a reversed range (`time_lo > time_hi`),
+  error) stops there, so after `candledb_iter_next` returns false check
+  `candledb_iter_status`: `CANDLEDB_OK` means the range really ended.
+- A scan returns NULL only when it cannot start, and `candledb_last_error`
+  says why: `CANDLEDB_INVAL` for a reversed range (`time_lo > time_hi`),
   refused as `read_range` and `delete_range` refuse it, otherwise the
   lock, meta page or allocation failure. A range with no records is an
   empty iterator, not NULL.
 - Paths are UTF-8 on every platform. Opening an existing file that is not
-  a SpikeDB database (too short, or no valid meta page) returns
-  `SPIKEDB_CORRUPT` and leaves it untouched; only a missing or empty file
-  is formatted. `spike_db_backup` refuses the database's own file.
+  a libcandledb database (too short, or no valid meta page) returns
+  `CANDLEDB_CORRUPT` and leaves it untouched; only a missing or empty file
+  is formatted. `candledb_backup` refuses the database's own file.
 - Maximum value length is 65000 bytes (a value must fit in a leaf with
   room for at least its own slot directory entry).
 - Close every iterator before the handle it came from. An iterator
-  borrows the `SpikeDB*` and holds a file lock; the library does not
+  borrows the `CandleDB*` and holds a file lock; the library does not
   track open iterators, so closing the handle first is undefined
   behavior.
-- A `SpikeDB*` handle is not thread-safe; use one handle per thread.
+- A `CandleDB*` handle is not thread-safe; use one handle per thread.
   Multiple handles and multiple processes on the same file are safe.
 
 ---
@@ -332,9 +332,9 @@ Use PowerShell 7.4+, CMake 3.24+, Ninja and an x64 MSVC or GCC toolchain:
 ./dd.ps1 doctor --non-interactive
 ./dd.ps1 build          # build Release and Debug
 ./dd.ps1 test           # full C suite + adoption checks, Release and Debug
-./dd.ps1 run            # build Release and run test_spike_db
-./dd.ps1 build debug --app spike_db
-./dd.ps1 test --app spike_db   # test the library (not an executable)
+./dd.ps1 run            # build Release and run test_candledb
+./dd.ps1 build debug --app candledb
+./dd.ps1 test --app candledb   # test the library (not an executable)
 ./dd.ps1 check --arch AVX512 --config Debug --yes
 ./dd.ps1 audit --yes    # structural audit hook + full suite
 ./dd.ps1 asan --yes     # ASan; also UBSan with GCC
@@ -348,7 +348,7 @@ Use PowerShell 7.4+, CMake 3.24+, Ninja and an x64 MSVC or GCC toolchain:
 The same entry point runs on Linux and in WSL under `pwsh`. dd discovers
 the Windows MSVC environment and toolchain; `./dd.ps1 doctor` diagnoses
 missing prerequisites without installing anything. Bare `./dd.ps1` shows
-help. `run` and `launch` reject the library target; `test_spike_db` is the
+help. `run` and `launch` reject the library target; `test_candledb` is the
 default runnable CLI and still contains all 68 tests.
 
 CI runs on Windows and Linux for pushes, pull requests and manual dispatch.
@@ -369,8 +369,8 @@ tests. Project commands write disposable build/test data, so unattended
 execution requires `--yes`; `--dry-run` does not write it.
 
 Native builds retain the CMake target/output names in
-`build/<platform>/<configuration>/`: `spike_db.lib` on MSVC,
-`libspike_db.a` on GCC, and `test_spike_db[.exe]`. Verification variants
+`build/<platform>/<configuration>/`: `candledb.lib` on MSVC,
+`libcandledb.a` on GCC, and `test_candledb[.exe]`. Verification variants
 use `build/<platform>/variants/<pass>-<arch>/<configuration>/`.
 CTest writes scratch files beneath each build's `tmp/`; direct `dd run`
 uses the repository's `tmp/`. Do not run two direct suites concurrently
@@ -401,8 +401,8 @@ update the test's expected release and validate on Windows and Linux.
 Keep the `-text` rules in [.gitattributes](.gitattributes): fingerprints
 must also pass from a fresh checkout. Do not edit vendored code in place.
 
-To build against the library directly, `src/spike_db.c` plus `src/spike_db.h`
-is the whole of it — `spike_db_internal.h` exists only for the test suite.
+To build against the library directly, `src/candledb.c` plus `src/candledb.h`
+is the whole of it — `candledb_internal.h` exists only for the test suite.
 
 ---
 
@@ -415,7 +415,7 @@ is the whole of it — `spike_db_internal.h` exists only for the test suite.
 | Windows MSVC AVX2       | ~2.0 M rec/s  | ~80 M rec/s   | 149        |
 | WSL GCC AVX2 (`/mnt/c`) | ~530 K rec/s  | ~38 M rec/s   | 149        |
 
-`spike_db_max_time` is a single cached page read once the per-symbol root
+`candledb_max_time` is a single cached page read once the per-symbol root
 page is warm. Sorted ingest takes a tail-append fast path that skips the
 skip-list descent entirely — on this benchmark that is 406k page pins
 instead of 1.98M.
@@ -427,13 +427,13 @@ instead of 1.98M.
 All of the above is implemented and covered by the test suite. Known gaps
 (read-ahead, snapshot isolation, compaction, direct I/O) are listed in
 [docs/design.md](docs/design.md). Note in particular that
-`SPIKEDB_SCAN_NONBLOCKING` gives read-committed scans, not snapshots.
+`CANDLEDB_SCAN_NONBLOCKING` gives read-committed scans, not snapshots.
 
 **Crash safety is not yet complete.** A commit publishes atomically via the
 meta flip, but the page writes that precede the flip go to *pre-existing*
 pages in place. If the process dies, or an I/O error occurs, after some of
 those writes have landed and before the flip, the file can be left
-internally inconsistent — `spike_db_verify` will report it. The next
+internally inconsistent — `candledb_verify` will report it. The next
 successful commit does not reliably repair it: it allocates from the
 older meta, so it can hand out pages the lost commit had already linked
 in (measured: a symbol the lost commit added ended up sharing its root
@@ -441,6 +441,6 @@ page with the next symbol written, and read that symbol's records). A
 batch is not all-or-nothing under a power cut. Closing this needs an
 undo/redo log and therefore a format
 change; it is the top item in [docs/testing.md](docs/testing.md) §6.
-Until then, treat SpikeDB as a store whose system of record is upstream
+Until then, treat libcandledb as a store whose system of record is upstream
 (the exchange, the vendor file) and use the transactional ingest cursor
-(`spike_db_batch_put_meta`) to resume after a restart.
+(`candledb_batch_put_meta`) to resume after a restart.

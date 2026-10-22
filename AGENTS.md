@@ -1,9 +1,9 @@
-# AGENTS.md — SpikeDB
+# AGENTS.md — libcandledb
 
 Single-file C11 key-value store for financial time series, keyed by
 `(symbol_u64, time_u64, seq_u32)`. Implementation is entirely in
-[src/spike_db.c](src/spike_db.c) + [src/spike_db.h](src/spike_db.h);
-[src/spike_db_internal.h](src/spike_db_internal.h) exists only so the test
+[src/candledb.c](src/candledb.c) + [src/candledb.h](src/candledb.h);
+[src/candledb_internal.h](src/candledb_internal.h) exists only so the test
 suite can reach inside.
 
 ## Read this first
@@ -13,7 +13,7 @@ suite can reach inside.
 | What is it, what's the public API, how do I build it? | [README.md](README.md) |
 | How does it work internally (page formats, algorithms, transactions, cache, locking)? | [docs/design.md](docs/design.md) |
 | How is it tested, and what is planned? | [docs/testing.md](docs/testing.md) |
-| What is the contract for a given function? | Doc comments in [src/spike_db.h](src/spike_db.h) |
+| What is the contract for a given function? | Doc comments in [src/candledb.h](src/candledb.h) |
 
 Do not restate design details in this file — update
 [docs/design.md](docs/design.md) instead.
@@ -21,10 +21,10 @@ Do not restate design details in this file — update
 ## Repository layout
 
 ```
-src/spike_db.c            implementation (all of it)
-src/spike_db.h            public header + API contracts
-src/spike_db_internal.h   test-only hooks (I/O table, CRC probe, audit)
-src/test_spike_db.c       test suite (self-contained harness, no framework)
+src/candledb.c            implementation (all of it)
+src/candledb.h            public header + API contracts
+src/candledb_internal.h   test-only hooks (I/O table, CRC probe, audit)
+src/test_candledb.c       test suite (self-contained harness, no framework)
 CMakeLists.txt            build definition (CMake + Ninja)
 dd.ps1 + .dd/             unmodified dd v0.2.2 runtime (do not fork)
 dd.psd1                   library/CLI metadata and project commands
@@ -40,7 +40,7 @@ build/                    build output, one directory per variant
 
 ## Build and test
 
-SpikeDB vendors the upstream dd driver without local changes; see
+libcandledb vendors the upstream dd driver without local changes; see
 [docs/dd-upstream.json](docs/dd-upstream.json) for the recorded hashes.
 `dd.psd1` is the home for target and project-command metadata, and this library
 does not declare external dependency pins. Inspect local commands with
@@ -52,10 +52,10 @@ and the shared [command reference](https://github.com/ZacWalk/dd/blob/main/docs/
 ./dd.ps1 build                  # Release and Debug
 ./dd.ps1 test                   # C suite + adoption test, both configurations
 ./dd.ps1 run                    # Release test CLI; bare dd shows help
-./dd.ps1 build debug --app spike_db
-./dd.ps1 test --app spike_db     # library-scoped C suite
+./dd.ps1 build debug --app candledb
+./dd.ps1 test --app candledb     # library-scoped C suite
 ./dd.ps1 check --arch AVX512 --config Debug --yes
-./dd.ps1 audit --yes            # -DSPIKEDB_AUDIT: structural audit hook
+./dd.ps1 audit --yes            # -DCANDLEDB_AUDIT: structural audit hook
 ./dd.ps1 asan --yes             # ASan (also UBSan on GCC)
 ./dd.ps1 lowmem --yes           # 16- and 32-page cache passes
 ./dd.ps1 all --yes              # check, audit, lowmem, asan
@@ -65,8 +65,8 @@ and the shared [command reference](https://github.com/ZacWalk/dd/blob/main/docs/
 
 - PowerShell 7.4+, CMake 3.24+, Ninja, x64 MSVC/GCC. dd owns toolchain
   discovery; `dd doctor` diagnoses prerequisites without installing them.
-- Standard artifacts: `build/<platform>/<config>/spike_db.lib` (MSVC) or
-  `libspike_db.a` (GCC), plus `test_spike_db[.exe]`. Platforms are
+- Standard artifacts: `build/<platform>/<config>/candledb.lib` (MSVC) or
+  `libcandledb.a` (GCC), plus `test_candledb[.exe]`. Platforms are
   `x64-windows` and `x64-linux`. Never hard-code platform archive suffixes
   in dd metadata; use `{libprefix}` and `{lib}`.
 - Project commands use `build/<platform>/variants/<pass>-<arch>/<config>/`
@@ -76,7 +76,7 @@ and the shared [command reference](https://github.com/ZacWalk/dd/blob/main/docs/
 - `--arch AVX2|AVX512`, `--config Release|Debug` and `--quick true|false`
   are project-command parameters, not built-in dd flags. `check` replaces
   the old `run -Arch ... -Config ...`. AVX512 requires a capable CPU.
-  The quick hint sets `SPIKEDB_TEST_MODE` but does not shorten the suite.
+  The quick hint sets `CANDLEDB_TEST_MODE` but does not shorten the suite.
 - CI (`.github/workflows/ci.yml`) runs `dd test`, `audit`, `lowmem` and
   `asan` on `windows-latest` and `ubuntu-latest`. MSVC has ASan only;
   GCC has ASan + UBSan. Windows CI checks sanitizer Debug compatibility.
@@ -86,22 +86,22 @@ and the shared [command reference](https://github.com/ZacWalk/dd/blob/main/docs/
   Regenerate all fingerprints on upgrades and test from a fresh checkout.
 
 **Always write scratch files to `tmp/`, never the repo root.** The C suite
-uses `tmp/test_spike_db.dat` relative to its working directory. CTest runs
+uses `tmp/test_candledb.dat` relative to its working directory. CTest runs
 inside each build tree to isolate variants; `dd run` uses the repo root.
 Do not run concurrent direct suites in the same working directory.
 
 ## Coding conventions
 
-- Public symbols: `spike_db_` / `SpikeDB_`. Internal statics:
-  `snake_case`, no prefix. Macros/constants: `SPIKEDB_` or `SPDB_`,
+- Public symbols: `candledb_` / `CandleDB_`. Internal statics:
+  `snake_case`, no prefix. Macros/constants: `CANDLEDB_` or `CDB_`,
   `UPPER_SNAKE_CASE`.
 - On-disk structs live inside `#pragma pack(push, 1)`; little-endian only.
 - Platform code is guarded with `#ifdef _WIN32` / `#ifdef _MSC_VER`.
   Every change must build with both MSVC `/W4` and GCC.
 - No external dependencies. Only libc plus OS file APIs.
-- Return `SpikeDB_Status`: `SPIKEDB_OK` (0), `SPIKEDB_NOT_FOUND` (-1),
-  `SPIKEDB_ERROR` (-2), `SPIKEDB_FULL` (-3), `SPIKEDB_CORRUPT` (-4),
-  `SPIKEDB_INVAL` (-5).
+- Return `CandleDB_Status`: `CANDLEDB_OK` (0), `CANDLEDB_NOT_FOUND` (-1),
+  `CANDLEDB_ERROR` (-2), `CANDLEDB_FULL` (-3), `CANDLEDB_CORRUPT` (-4),
+  `CANDLEDB_INVAL` (-5).
 
 ## Invariants that break things silently
 
@@ -115,7 +115,7 @@ Do not run concurrent direct suites in the same working directory.
   CRC trailer. A page written with a bare `io_write` fails its own
   checksum the next time it is read, which looks like disk corruption.
 - **The last 4 bytes of every page are the checksum.** Sizes and offsets
-  are relative to `SPDB_PAGE_BODY`, never `SPIKEDB_PAGE_SIZE`. Any layout
+  are relative to `CDB_PAGE_BODY`, never `CANDLEDB_PAGE_SIZE`. Any layout
   that runs to the end of the page silently eats the CRC.
 - **Leaves have two layouts.** `LeafHeader.record_size == 0` is the
   variable-width slot directory; non-zero is a fixed columnar leaf with no
@@ -124,7 +124,7 @@ Do not run concurrent direct suites in the same working directory.
     otherwise you are reinterpreting the `times[]` column as slots.
 - **Every pin needs a matching unpin on every path, including errors.**
   A leaked pin starves the clock sweep and surfaces much later as
-  `SPIKEDB_FULL` from an unrelated write. `./dd.ps1 lowmem` and
+  `CANDLEDB_FULL` from an unrelated write. `./dd.ps1 lowmem` and
   `./dd.ps1 audit` both catch these early.
 - **A pinned pointer is only valid while pinned.** Any intervening pin can
   evict/reuse the slot, so re-pin rather than caching `uint8_t*` across
@@ -150,25 +150,25 @@ Do not run concurrent direct suites in the same working directory.
   readers on the older meta still need. See §6 of the design doc before
   touching `cache_evict` / `cache_flush_all` / `cache_discard_dirty`.
 - **Changing any on-disk struct changes the format.** There is no
-  migration path; bump `SPIKEDB_MAGIC`, update the matching
-  `SPDB_STATIC_ASSERT` (the build fails until you do), and note it in
+  migration path; bump `CANDLEDB_MAGIC`, update the matching
+  `CDB_STATIC_ASSERT` (the build fails until you do), and note it in
   [docs/design.md](docs/design.md) and the README status note.
 - **Deleting a symbol directory slot leaves a tombstone.** Zeroing it
   would cut the probe chain of any symbol that collided with it.
 - **An iterator borrows its handle and holds a file lock.** It must be
-  closed before `spike_db_close`; the library does not track open
+  closed before `candledb_close`; the library does not track open
   iterators and will not save a caller who gets the order wrong.
-- A `SpikeDB*` handle is single-threaded by contract. Do not add locking
+- A `CandleDB*` handle is single-threaded by contract. Do not add locking
   inside the handle to "fix" a threading bug in a caller.
 
 ## Tests
 
-`src/test_spike_db.c` uses a tiny built-in harness — do not add a test
+`src/test_candledb.c` uses a tiny built-in harness — do not add a test
 framework.
 
 - Declare with `TEST(test_my_thing) { ... }`, assert with
   `CHECK(cond, fmt, ...)` (fails and returns), finish with `PASS()`.
-- Call `cleanup()` before/after so `tmp/test_spike_db.dat` does not leak
+- Call `cleanup()` before/after so `tmp/test_candledb.dat` does not leak
   between tests. A `CHECK` failure returns immediately, so a failing test
   leaks its handle and every later test then runs against stale data —
   `cleanup()` warns when it cannot delete the file. Fix the *first*
@@ -176,7 +176,7 @@ framework.
 - Register the test by adding `run_test_my_thing();` to `main`, in order.
 - Default cache for tests is `TEST_CACHE = 512` pages (32 MiB); override
   with `./dd.ps1 lowmem` for the low-memory pass.
-- Fault injection: install `g_fault_ops` with `spike_db_internal_set_io`
+- Fault injection: install `g_fault_ops` with `candledb_internal_set_io`
   and `fault_arm(FAULT_WRITE, n)`. Start every fault scenario from
   `fresh_db_with(...)` — an aborted commit can leave the file damaged, and
   a damaged file answers the next question about the wrong thing.

@@ -1,9 +1,9 @@
 @{
     schema = 1
     project = @{
-        name = 'spike-db'
+        name = 'libcandledb'
         type = 'library'
-        'default-target' = 'test_spike_db'
+        'default-target' = 'test_candledb'
     }
     dependencies = @{ owner = 'application' }
     build = @{
@@ -12,20 +12,20 @@
     }
     targets = @(
         @{
-            id = 'spike_db'
+            id = 'candledb'
             kind = 'library'
-            'cmake-target' = 'spike_db'
-            'test-label' = 'spike_db'
-            'debug-path' = 'build/{platform}/debug/{libprefix}spike_db{lib}'
-            'release-path' = 'build/{platform}/release/{libprefix}spike_db{lib}'
+            'cmake-target' = 'candledb'
+            'test-label' = 'candledb'
+            'debug-path' = 'build/{platform}/debug/{libprefix}candledb{lib}'
+            'release-path' = 'build/{platform}/release/{libprefix}candledb{lib}'
         },
         @{
-            id = 'test_spike_db'
+            id = 'test_candledb'
             kind = 'cli'
-            'cmake-target' = 'test_spike_db'
-            'test-label' = 'spike_db'
-            'debug-path' = 'build/{platform}/debug/test_spike_db{exe}'
-            'release-path' = 'build/{platform}/release/test_spike_db{exe}'
+            'cmake-target' = 'test_candledb'
+            'test-label' = 'candledb'
+            'debug-path' = 'build/{platform}/debug/test_candledb{exe}'
+            'release-path' = 'build/{platform}/release/test_candledb{exe}'
         }
     )
     commands = @{
@@ -42,7 +42,7 @@
             }
         }
         audit = @{
-            description = 'Build with SPIKEDB_AUDIT and run the full suite.'
+            description = 'Build with CANDLEDB_AUDIT and run the full suite.'
             script = 'scripts/verify.ps1'
             effects = 'write'
             'supports-dry-run' = $true
