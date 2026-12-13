@@ -1,4 +1,14 @@
 include_guard(GLOBAL)
+# Every project in one build that vendors dd includes its own copy of this file, and CMake's functions are global, so
+# the copy included last would replace the others' definitions. The newest copy is kept instead, whichever order the
+# projects are added in: a copy returns at once where one of its level or a later one has already defined the
+# functions. The level rises when what these functions accept changes; level 2 brought sibling checkouts, level 3
+# guards already-populated FetchContent dependencies and toolchain-specific ExternalProject arguments.
+get_property(dd_defined_level GLOBAL PROPERTY DD_DEPENDENCIES_LEVEL)
+if(dd_defined_level AND dd_defined_level GREATER_EQUAL 3)
+    return()
+endif()
+set_property(GLOBAL PROPERTY DD_DEPENDENCIES_LEVEL 3)
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     include(FetchContent)
     include(ExternalProject)
@@ -14,7 +24,9 @@ function(dd_dependency_arguments manifest name output)
         if(NOT size EQUAL 64 OR NOT digest MATCHES "^[0-9a-f]+$" OR NOT url MATCHES "^https://")
             message(FATAL_ERROR "Archive ${name} requires HTTPS and SHA-256")
         endif()
-        set(arguments URL "${url}" URL_HASH "SHA256=${digest}" DOWNLOAD_EXTRACT_TIMESTAMP TRUE TLS_VERIFY TRUE)
+        # Extraction time, not the archive's: a recipe that keeps one source directory across
+        # pins must rebuild what it compiled from the old archive, whatever dates the new one has.
+        set(arguments URL "${url}" URL_HASH "SHA256=${digest}" DOWNLOAD_EXTRACT_TIMESTAMP FALSE TLS_VERIFY TRUE)
     else()
         string(JSON commit GET "${declarations}" dependencies "${name}" commit)
         string(LENGTH "${commit}" size)
@@ -28,12 +40,41 @@ function(dd_dependency_arguments manifest name output)
     if(url MATCHES "[;\"$\\ \t\r\n]")
         message(FATAL_ERROR "Invalid acquisition URL")
     endif()
+    string(JSON sibling ERROR_VARIABLE no_sibling GET "${declarations}" dependencies "${name}" sibling)
+    if(NOT no_sibling)
+        if(NOT missing_hash OR NOT sibling MATCHES "^\\.\\./[A-Za-z0-9][A-Za-z0-9._-]*$")
+            message(FATAL_ERROR "Dependency ${name}: a sibling is ../FOLDER, beside the project, and only a Git dependency has one")
+        endif()
+        # A declaration may name the checkout a developer keeps beside the project ("sibling": "../libdesktop").
+        # Where the project turns DD_SIBLINGS on, that checkout - HEAD and local edits included - is built instead of
+        # the pin, which stays recorded; a clone without the sibling builds the pin. DD_SIBLINGS is the project's own
+        # option: this file never declares it, so no build tree caches a value the project did not choose. The
+        # manifest is <project>/cmake/dd-dependencies.json, and a sibling sits beside <project>.
+        get_filename_component(manifest_directory "${manifest}" DIRECTORY)
+        get_filename_component(project_directory "${manifest_directory}" DIRECTORY)
+        get_filename_component(checkout "${project_directory}/${sibling}" ABSOLUTE)
+        # A build tree configured before the declaration named the sibling may still hold that checkout as a
+        # FetchContent override. Whether the sibling builds is DD_SIBLINGS' decision, so that override is forgotten.
+        string(REPLACE "-" "_" content_name "${name}")
+        string(TOUPPER "${content_name}" upper_name)
+        if(DEFINED CACHE{FETCHCONTENT_SOURCE_DIR_${upper_name}}
+           AND NOT "$CACHE{FETCHCONTENT_SOURCE_DIR_${upper_name}}" STREQUAL "")
+            get_filename_component(override "$CACHE{FETCHCONTENT_SOURCE_DIR_${upper_name}}" ABSOLUTE)
+            if(override STREQUAL checkout)
+                unset(FETCHCONTENT_SOURCE_DIR_${upper_name} CACHE)
+            endif()
+        endif()
+        if(DD_SIBLINGS AND EXISTS "${checkout}/CMakeLists.txt" AND NOT IS_SYMLINK "${checkout}")
+            set(arguments SOURCE_DIR "${checkout}")
+            message(STATUS "dd: ${name} builds from the sibling checkout ${checkout}, not its pin ${commit}")
+        endif()
+    endif()
     set(${output} "${arguments}" PARENT_SCOPE)
 endfunction()
 
-function(dd_check_archive_source source initialize)
-    if(IS_SYMLINK "${source}" OR IS_SYMLINK "${source}.dd-sha256")
-        message(FATAL_ERROR "Refusing linked archive source or fingerprint")
+function(dd_archive_fingerprint source output)
+    if(IS_SYMLINK "${source}")
+        message(FATAL_ERROR "Refusing linked archive source")
     endif()
     file(GLOB_RECURSE paths RELATIVE "${source}" LIST_DIRECTORIES FALSE "${source}/*")
     list(SORT paths)
@@ -46,6 +87,14 @@ function(dd_check_archive_source source initialize)
         string(APPEND fingerprint "${path}:${digest}\n")
     endforeach()
     string(SHA256 digest "${fingerprint}")
+    set(${output} "${digest}" PARENT_SCOPE)
+endfunction()
+
+function(dd_check_archive_source source initialize)
+    if(IS_SYMLINK "${source}.dd-sha256")
+        message(FATAL_ERROR "Refusing linked archive fingerprint")
+    endif()
+    dd_archive_fingerprint("${source}" digest)
     if(EXISTS "${source}.dd-sha256")
         file(READ "${source}.dd-sha256" previous)
         if(NOT previous STREQUAL digest)
@@ -119,12 +168,59 @@ function(dd_load_dependencies manifest)
         endif()
         string(REPLACE "-" "_" content_name "${name}")
         string(TOUPPER "${content_name}" upper_name)
+        list(GET acquisition 0 first_argument)
+        # dd_dependency_arguments has forgotten an override naming the declared sibling; any other bypasses the pin.
         if(DEFINED FETCHCONTENT_SOURCE_DIR_${upper_name} AND NOT "${FETCHCONTENT_SOURCE_DIR_${upper_name}}" STREQUAL "")
             message(FATAL_ERROR "Source overrides bypass recorded pins: ${name}. Use a separate development integration explicitly.")
         endif()
         set(cache "${CMAKE_BINARY_DIR}/_deps")
         if(IS_SYMLINK "${cache}")
             message(FATAL_ERROR "Refusing linked dependency cache: ${cache}")
+        endif()
+        set(external_arguments
+            CMAKE_ARGS "-DCMAKE_INSTALL_PREFIX:PATH=<INSTALL_DIR>"
+                "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
+                "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
+                "-DCMAKE_CXX_STANDARD:STRING=23")
+        if(CMAKE_BUILD_TYPE)
+            list(APPEND external_arguments "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}")
+        endif()
+        if(MSVC AND CMAKE_MSVC_RUNTIME_LIBRARY)
+            list(APPEND external_arguments "-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=${CMAKE_MSVC_RUNTIME_LIBRARY}")
+        endif()
+        if(method STREQUAL "fetchcontent")
+            # A parent project in the same build may already have populated this FetchContent dependency (for example
+            # via a sibling or its own pin). Reuse that population without creating unused cache folders or checking a
+            # non-existent archive directory for this manifest's pin.
+            string(TOLOWER "${content_name}" lower_content_name)
+            FetchContent_GetProperties(${content_name})
+            if(${lower_content_name}_POPULATED)
+                message(STATUS "dd: ${name} already populated at ${${lower_content_name}_SOURCE_DIR}; reusing enclosing build's dependency")
+                set(${content_name}_SOURCE_DIR "${${lower_content_name}_SOURCE_DIR}" PARENT_SCOPE)
+                set(${content_name}_BINARY_DIR "${${lower_content_name}_BINARY_DIR}" PARENT_SCOPE)
+                continue()
+            endif()
+        endif()
+        if(first_argument STREQUAL "SOURCE_DIR")
+            # A sibling checkout is the developer's own tree: built where it lies, local edits included, and never
+            # held to the pin or fingerprinted, since it is not dd's to protect.
+            list(GET acquisition 1 source)
+            set(binary "${cache}/${name}-sibling-build")
+            set(install "${cache}/${name}-sibling-install")
+            if(method STREQUAL "fetchcontent")
+                FetchContent_Declare(${content_name} SOURCE_DIR "${source}" BINARY_DIR "${binary}")
+                FetchContent_MakeAvailable(${content_name})
+            else()
+                ExternalProject_Add(dd-dep-${name}
+                    PREFIX "${cache}/${name}-sibling-external"
+                    SOURCE_DIR "${source}" BINARY_DIR "${binary}" INSTALL_DIR "${install}"
+                    BUILD_ALWAYS TRUE
+                    ${external_arguments})
+            endif()
+            set(${content_name}_SOURCE_DIR "${source}" PARENT_SCOPE)
+            set(${content_name}_BINARY_DIR "${binary}" PARENT_SCOPE)
+            set(${content_name}_INSTALL_DIR "${install}" PARENT_SCOPE)
+            continue()
         endif()
         set(source "${cache}/${name}-${commit}-src")
         string(SUBSTRING "${commit}" 0 16 short_commit)
@@ -165,12 +261,7 @@ function(dd_load_dependencies manifest)
                 PREFIX "${prefix}"
                 SOURCE_DIR "${source}" BINARY_DIR "${binary}" INSTALL_DIR "${install}"
                 UPDATE_COMMAND ""
-                CMAKE_ARGS "-DCMAKE_INSTALL_PREFIX:PATH=<INSTALL_DIR>"
-                    "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}"
-                    "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
-                    "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
-                    "-DCMAKE_CXX_STANDARD:STRING=20"
-                    "-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=${CMAKE_MSVC_RUNTIME_LIBRARY}")
+                ${external_arguments})
             if(NOT not_archive)
                 ExternalProject_Add_Step(dd-dep-${name} verify-source
                     COMMAND "${CMAKE_COMMAND}" "-DDD_ARCHIVE_SOURCE=${source}" -DDD_ARCHIVE_INITIALIZE=ON -P "${CMAKE_CURRENT_FUNCTION_LIST_FILE}"
@@ -184,5 +275,23 @@ function(dd_load_dependencies manifest)
 endfunction()
 
 if(CMAKE_SCRIPT_MODE_FILE AND DEFINED DD_ARCHIVE_SOURCE)
-    dd_check_archive_source("${DD_ARCHIVE_SOURCE}" "${DD_ARCHIVE_INITIALIZE}")
+    if(DEFINED DD_ARCHIVE_REFERENCE)
+        if(NOT IS_DIRECTORY "${DD_ARCHIVE_WORK}")
+            message(FATAL_ERROR "Archive verification requires a temporary directory")
+        endif()
+        file(ARCHIVE_EXTRACT INPUT "${DD_ARCHIVE_REFERENCE}" DESTINATION "${DD_ARCHIVE_WORK}")
+        file(GLOB contents "${DD_ARCHIVE_WORK}/*")
+        list(REMOVE_ITEM contents "${DD_ARCHIVE_WORK}/.DS_Store")
+        list(LENGTH contents count)
+        if(NOT count EQUAL 1 OR NOT IS_DIRECTORY "${contents}")
+            set(contents "${DD_ARCHIVE_WORK}")
+        endif()
+        dd_archive_fingerprint("${contents}" expected)
+        dd_archive_fingerprint("${DD_ARCHIVE_SOURCE}" actual)
+        if(NOT actual STREQUAL expected)
+            message(FATAL_ERROR "Preserving edited archive source: ${DD_ARCHIVE_SOURCE}")
+        endif()
+    else()
+        dd_check_archive_source("${DD_ARCHIVE_SOURCE}" "${DD_ARCHIVE_INITIALIZE}")
+    endif()
 endif()

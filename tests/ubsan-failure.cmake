@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT EXISTS "${PROBE}" OR NOT IS_ABSOLUTE "${TEST_DIRECTORY}")
     message(FATAL_ERROR "Expected a compiled UBSan probe and an absolute test directory")

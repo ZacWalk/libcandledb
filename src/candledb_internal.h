@@ -14,7 +14,8 @@
 #include "candledb.h"
 
 #ifdef __cplusplus
-extern "C" {
+extern "C"
+{
 #endif
 
 /*----------------------------------------------------------------------------
@@ -25,8 +26,7 @@ extern "C" {
  * another. This lets one process compare them.
  *--------------------------------------------------------------------------*/
 
-uint32_t candledb_internal_crc32c(const void* data, size_t len,
-                                  int force_software);
+uint32_t candledb_internal_crc32c(const void* data, size_t len, int force_software);
 
 /*----------------------------------------------------------------------------
  * Injectable I/O
@@ -40,21 +40,21 @@ uint32_t candledb_internal_crc32c(const void* data, size_t len,
  * concurrently with anything else. `ctx` is untouched by the library.
  *--------------------------------------------------------------------------*/
 
-typedef struct CandleDB_IoOps {
-    CandleDB_Status (*read  )(CandleDB* db, uint32_t page_id, void* buf);
-    CandleDB_Status (*write )(CandleDB* db, uint32_t page_id, const void* buf);
-    CandleDB_Status (*fsync )(CandleDB* db);
-    CandleDB_Status (*lock  )(CandleDB* db, bool exclusive);
-    void            (*unlock)(CandleDB* db);
-    void*           ctx;
+typedef struct CandleDB_IoOps
+{
+	CandleDB_Status (*read)(CandleDB* db, uint32_t page_id, void* buf);
+	CandleDB_Status (*write)(CandleDB* db, uint32_t page_id, const void* buf);
+	CandleDB_Status (*fsync)(CandleDB* db);
+	CandleDB_Status (*lock)(CandleDB* db, bool exclusive);
+	void (*unlock)(CandleDB* db);
+	void* ctx;
 } CandleDB_IoOps;
 
 /* The real OS implementations, for a wrapper to delegate to. */
 extern const CandleDB_IoOps candledb_internal_io_os;
 
 /* Install `ops` (NULL restores the default) and return the previous table. */
-const CandleDB_IoOps* candledb_internal_set_io(CandleDB* db,
-                                               const CandleDB_IoOps* ops);
+const CandleDB_IoOps* candledb_internal_set_io(CandleDB* db, const CandleDB_IoOps* ops);
 
 /* The `ctx` of the currently installed table, so a wrapper can find its
  * own state from the CandleDB* the library hands it. */

@@ -24,8 +24,9 @@ See [docs/design.md](design.md) for the mechanisms these claims rest on.
 ## 0. Where we are today
 
 `src/test_candledb.c` holds 68 deterministic tests on a small built-in
-harness (`TEST` / `CHECK` / `PASS`), run by `dd.ps1` on MSVC and GCC. They cover open/close, put/get, persistence across reopen, ordered
-and bounded scans, multi-symbol isolation, out-of-order and mid-leaf
+harness (`TEST` / `CHECK` / `PASS`), run by CTest on MSVC and GCC. They
+cover open/close, put/get, persistence across reopen, ordered and bounded
+scans, multi-symbol isolation, out-of-order and mid-leaf
 inserts, `min`/`max`/`count`, batch atomicity on duplicates, retention,
 read-only opens, oversized values, 300-symbol directory stress, torn meta
 recovery, five cache dirty-spill scenarios, the `seq` tiebreaker, as-of
@@ -65,41 +66,33 @@ And four keep a mistake or a damaged file from costing data:
 | `test_read_range_reports_corrupt_page` | `read_range` over a leaf that fails its checksum returns `CANDLEDB_CORRUPT`, not an empty `CANDLEDB_OK` |
 | `test_utf8_paths` | A UTF-8 database and backup path with non-ASCII characters land under that name (Windows converts to UTF-16) |
 
-CI runs on Windows and Linux for every push, pull request and manual dispatch.
-It first runs `dd.ps1 dep install --non-interactive` and
-`dd.ps1 doctor --non-interactive`; all verification commands are non-interactive.
-Failed jobs retain only logs and JUnit/CTest reports for seven days, not test
-databases or other persistent data.
+Verification passes, all through the repository's `dd` wrappers (`.\dd.ps1` on
+Windows, `./dd` on Linux):
 
-Verification passes:
-
-| Pass | Command | Catches |
+| Pass | Where | Catches |
 |---|---|---|
-| Default | `dd.ps1 test` | All 68 functional tests plus dd adoption checks, in Release and Debug on MSVC and GCC |
-| Audit | `dd.ps1 audit --yes` | Cache/hash-table/pin invariants at the exit of every mutating call (§5) |
-| Sanitizers | `dd.ps1 asan --yes` (Windows CI adds `--config Debug`) | ASan on MSVC; ASan + UBSan on GCC: out-of-bounds, misaligned loads, leaks |
-| Low-memory | `dd.ps1 lowmem --yes` (16 and 32 pages) | Leaked page pins, which surface as `CANDLEDB_FULL` once the clock sweep runs out of victims |
-
-The project commands default to Release/AVX2 and accept `--config Debug`,
-`--arch AVX512` and the harmless legacy hint `--quick true`. Use
-`dd.ps1 check --config Debug --yes` for a single-configuration functional
-pass, or `dd.ps1 all --yes` for every variant. `--dry-run` returns the
-planned cache flags and build paths without changing build state.
-Variant CTest runs select tests labelled `candledb`; the normal `dd test` also runs
-`dd_adoption`, which checks the byte-pinned runtime and adapter contract.
-It also checks CI platforms/lifecycle, the README badge and the single root
-driver, parses the actual PowerShell entry points and rejects invalid build
-configurations before configuring.
-On GCC, sanitizer builds disable UBSan recovery so findings fail the command
-and remain visible with CTest's `--output-on-failure`. Sanitizer passes also
-run `ubsan_failure`: a signed-overflow probe inheriting the library's sanitizer
-flags must fail a nested CTest run and expose its UBSan diagnostic, even with
-`UBSAN_OPTIONS=halt_on_error=0`. This check is not built on MSVC or in
-non-sanitizer configurations.
-CTest runs in each build directory and creates its own `tmp/`, so Windows,
-WSL, Debug, Release and cache/sanitizer variants do not share test databases.
-Direct `dd run` still uses the repository's `tmp/`.
+| Default | `candledb_suite`, in every `dd test` | All 68 functional tests, in Debug and Release on MSVC and GCC |
+| C++ | `candledb_cxx`, in every `dd test` | The header as the C++23 applications read it, and their round trip |
+| Audit | `candledb_audit` (label `audit`), in every `dd test` | Cache/hash-table/pin invariants at the exit of every mutating call (§5) |
+| Low-memory | `candledb_cache16`, `candledb_cache32` (label `lowmem`), in every `dd test` | Leaked page pins, which surface as `CANDLEDB_FULL` once the clock sweep runs out of victims |
+| Sanitizers | `dd asan` (Debug) | ASan on MSVC; ASan + UBSan on GCC: out-of-bounds, misaligned loads, leaks |
 | Layout guards | any build | `CDB_STATIC_ASSERT` fails the build if a packed struct changes size or a capacity would overrun the checksum trailer |
+
+CI runs `dd test` and `dd asan` on Windows and Ubuntu for every push, pull
+request and manual dispatch; a failed job keeps CTest's logs for seven days,
+not test databases. Every test carries the labels `candledb` and `headless`,
+and one pass runs alone by its own label, CTest's arguments passing through the
+wrapper: `.\dd.ps1 test-debug -L lowmem`.
+On GCC, the sanitizer build disables UBSan recovery so findings fail the run
+and remain visible with CTest's `--output-on-failure`, and it also runs
+`candledb_ubsan_failure`: a signed-overflow probe built with the same flags
+must fail a nested CTest run and expose its UBSan diagnostic, even with
+`UBSAN_OPTIONS=halt_on_error=0`. This check is not built on MSVC or outside
+the sanitizer build.
+Each test runs in a folder of its own in its build tree and makes its own
+`tmp/` there, so Windows, WSL, Debug, Release, the sanitizer build and the
+passes within one build never share a database. A direct run of
+`test_candledb [--cache PAGES]` uses `tmp/` under its working directory.
 
 The low-memory pass is the cheap proxy for the pin-balance audit in §5:
 at 16 pages (the 1 MiB minimum) any unmatched `page_pin` starves the sweep
@@ -118,18 +111,19 @@ Every configuration must run in CI. Bugs live in the gaps between them.
 
 | Build | Purpose | Notes |
 |---|---|---|
-| **Debug** | Invariant checking | `assert()` active, structural audits enabled (§5), no optimization |
-| **Release** | What we actually ship | `/O2` or `-O2`; validates the optimized machine code, not the source |
+| **Debug** | Invariant checking | `assert()` active, no optimization; the audit build (§5) runs beside it |
+| **Release** | What we actually ship | `/O2` or `-O3`; validates the optimized machine code, not the source |
 | **Coverage** | Branch-coverage measurement (§9) | GCC `--coverage`, no optimization |
-| **ASan + UBSan** | Memory and UB errors | GCC/Clang; also catches leaked allocations at exit |
+| **ASan + UBSan** | Memory and UB errors | ASan alone with MSVC; also catches leaked allocations at exit |
 | **Valgrind (Linux)** | Uninitialized on-disk bytes | Catches padding/reserved fields written un-zeroed into the file |
 
-Cross-product with both compilers (MSVC, GCC) and both ISA settings
-(`AVX2`, `AVX512`). The ISA axis matters because CRC-32C has a hardware
-path and a software fallback that must produce identical checksums; a
-divergence there makes files written on one machine unreadable on another.
+Cross-product with both compilers (MSVC, GCC). The library is compiled for
+AVX2; the instruction-set question that matters is CRC-32C's hardware path
+against its software fallback, which must produce identical checksums, since
+a divergence makes files written on one machine unreadable on another.
 `test_crc32_paths_agree` covers that directly by comparing the two paths in
-one process through `candledb_internal_crc32c`.
+one process through `candledb_internal_crc32c`, so no second instruction-set
+build is needed.
 
 ---
 
@@ -239,9 +233,10 @@ Route these through a test-controllable allocator and run the same
 handle that never reaches disk, and `CDB_AUDIT` calls it from the exit of
 `candledb_open`, `candledb_write`, `candledb_symbol_define`,
 `candledb_truncate_before`, `candledb_delete_range` and
-`candledb_symbol_drop` when the build defines `CANDLEDB_AUDIT`
-(`dd.ps1 audit`). CI runs the suite both with and without, since the audit
-perturbs nothing but is worth keeping off the default path.
+`candledb_symbol_drop` when the build defines `CANDLEDB_AUDIT`, as the
+`candledb_audit` test's copy of the library does. Every `dd test` runs the
+suite both with and without, since the audit perturbs nothing but is worth
+keeping out of the library its consumers link.
 
 Covered today (page cache):
 - Every valid slot is in the hash table exactly once and maps back to

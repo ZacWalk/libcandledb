@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "libcandledb"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/libcandledb"
+abstract: >-
+  libcandledb is a single-file, embeddable, append-dominant time-series store
+  for financial market data, written in C11. Records are keyed by symbol, time
+  and a sequence number, kept in one skip list of 64 KB leaf pages per symbol
+  in a single checksummed file read through its own page cache rather than
+  mmap, so files grow far beyond memory. One ingester commits atomic batches,
+  with its ingest cursor, while many reader processes scan, replay and poll
+  the same file.
+keywords:
+  - "time series"
+  - "market data"
+  - "embedded database"
+  - "skip list"
+  - "storage engine"
+  - "C11"
+license: MIT

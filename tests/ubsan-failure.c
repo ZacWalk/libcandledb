@@ -2,8 +2,8 @@
 
 int main(void)
 {
-    volatile int maximum = INT_MAX;
-    volatile int overflow = maximum + 1;
-    (void)overflow;
-    return 0;
+	volatile int maximum = INT_MAX;
+	volatile int overflow = maximum + 1;
+	(void)overflow;
+	return 0;
 }
